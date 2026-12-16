@@ -125,8 +125,11 @@ private:
     DashStyle m_currentStyle;
     COLORREF m_customColors[16]; // For ChooseColor dialog
 
-    // Optimization: Cached Background (Screen + Dim)
+    // Optimization: Cached Background (Screen + Dim) & Persistent Back Buffer
     HBITMAP m_hbmCachedBackground;
+    HBITMAP m_hbmBackBuffer;
+    int m_backBufferW;
+    int m_backBufferH;
 
     // UI State
     int m_hoveredButtonIndex;
@@ -291,6 +294,9 @@ OverlayWindow::OverlayWindow(HINSTANCE hInstance)
       m_currentWidth(3.0f),
       m_currentStyle(DashStyleSolid),
       m_hbmCachedBackground(NULL),
+      m_hbmBackBuffer(NULL),
+      m_backBufferW(0),
+      m_backBufferH(0),
       m_hoveredButtonIndex(-1),
       m_draggingShape(NULL),
       m_lastMousePos(0, 0),
@@ -322,8 +328,11 @@ OverlayWindow::OverlayWindow(HINSTANCE hInstance)
 OverlayWindow::~OverlayWindow() {
     if (m_screenBitmap) delete m_screenBitmap;
     if (m_hbmCachedBackground) DeleteObject(m_hbmCachedBackground);
+    if (m_hbmBackBuffer) DeleteObject(m_hbmBackBuffer);
     for (auto* s : m_shapes) delete s;
     m_shapes.clear();
+    for (auto* s : m_redoShapes) delete s;
+    m_redoShapes.clear();
     if (m_currentShape) delete m_currentShape;
 }
 
@@ -375,6 +384,12 @@ void OverlayWindow::Show() {
     m_redoShapes.clear();
     
     if (m_hbmCachedBackground) { DeleteObject(m_hbmCachedBackground); m_hbmCachedBackground = NULL; }
+    if (m_hbmBackBuffer) {
+        DeleteObject(m_hbmBackBuffer);
+        m_hbmBackBuffer = NULL;
+        m_backBufferW = 0;
+        m_backBufferH = 0;
+    }
 
     CaptureScreen();
     ShowWindow(m_hwnd, SW_SHOW);
@@ -393,6 +408,12 @@ void OverlayWindow::Hide() {
         m_screenBitmap = NULL;
     }
     if (m_hbmCachedBackground) { DeleteObject(m_hbmCachedBackground); m_hbmCachedBackground = NULL; }
+    if (m_hbmBackBuffer) {
+        DeleteObject(m_hbmBackBuffer);
+        m_hbmBackBuffer = NULL;
+        m_backBufferW = 0;
+        m_backBufferH = 0;
+    }
     
     // Clear Shapes to prevent ghosting on next show
     for (auto* s : m_shapes) delete s;
@@ -696,10 +717,17 @@ LRESULT CALLBACK OverlayWindow::WindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPAR
 }
 
 void OverlayWindow::OnPaint(HDC hdc) {
-    // Double Buffering
+    if (m_virtualScreenWidth <= 0 || m_virtualScreenHeight <= 0) return;
+
+    // Persistent Double Buffering
     HDC hdcMem = CreateCompatibleDC(hdc);
-    HBITMAP hbmMem = CreateCompatibleBitmap(hdc, m_virtualScreenWidth, m_virtualScreenHeight);
-    HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, hbmMem);
+    if (!m_hbmBackBuffer || m_backBufferW != m_virtualScreenWidth || m_backBufferH != m_virtualScreenHeight) {
+        if (m_hbmBackBuffer) DeleteObject(m_hbmBackBuffer);
+        m_hbmBackBuffer = CreateCompatibleBitmap(hdc, m_virtualScreenWidth, m_virtualScreenHeight);
+        m_backBufferW = m_virtualScreenWidth;
+        m_backBufferH = m_virtualScreenHeight;
+    }
+    HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, m_hbmBackBuffer);
 
     UINT monDpi = GetSelectionMonitorDpi();
 
@@ -784,6 +812,7 @@ void OverlayWindow::OnPaint(HDC hdc) {
     }
 
     // Now Draw Shapes & UI on top (Dynamic Elements)
+    {
     Graphics graphics(hdcMem);
     graphics.SetSmoothingMode(SmoothingModeAntiAlias);
     graphics.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
@@ -1100,12 +1129,12 @@ void OverlayWindow::OnPaint(HDC hdc) {
             graphics.DrawString(text, -1, &tipFont, PointF(tipX + padTipX, tipY + padTipY), &tipText);
         }
     }
+    } // Flush GDI+ Graphics before BitBlt & DeleteDC
 
     // Final Blit
     BitBlt(hdc, 0, 0, m_virtualScreenWidth, m_virtualScreenHeight, hdcMem, 0, 0, SRCCOPY);
 
     SelectObject(hdcMem, hbmOld);
-    DeleteObject(hbmMem);
     DeleteDC(hdcMem);
 }
 
@@ -1133,40 +1162,48 @@ void OverlayWindow::OnMouseDown(int x, int y) {
             HDC hdcMem = CreateCompatibleDC(hdcScreen);
             HBITMAP hbmClip = CreateCompatibleBitmap(hdcScreen, w, h);
             HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, hbmClip);
-            
-            Graphics g(hdcMem);
-            g.DrawImage(m_screenBitmap, 0, 0, selLeft, selTop, w, h, UnitPixel); 
-            
+
+            {
+                Graphics g(hdcMem);
+                if (m_screenBitmap) {
+                    g.DrawImage(m_screenBitmap, 0, 0, selLeft, selTop, w, h, UnitPixel);
+                }
+            }
+            SelectObject(hdcMem, hbmOld);
+
+            bool keepBitmap = false;
             if (choice == 1) { // SAVE TO FILE
                 std::wstring path;
                 POINT ptCenter = GetDominantMonitorCenter();
                 if (SaveFileDialog(m_hwnd, path, ptCenter.x, ptCenter.y)) {
-                    // Save
                     CLSID encoderClsid;
-                    // Check extension
                     std::wstring ext = L"jpg";
                     size_t pos = path.find_last_of(L".");
                     if (pos != std::wstring::npos) ext = path.substr(pos + 1);
-                    // ToLower
                     std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-                    
+
                     if (ext == L"png") GetEncoderClsid(L"image/png", &encoderClsid);
                     else if (ext == L"bmp") GetEncoderClsid(L"image/bmp", &encoderClsid);
                     else GetEncoderClsid(L"image/jpeg", &encoderClsid);
-                    
+
                     Bitmap bmp(hbmClip, NULL);
                     bmp.Save(path.c_str(), &encoderClsid, NULL);
                     Hide();
                 }
             } else if (choice == 2) { // COPY TO CLIPBOARD
-                OpenClipboard(m_hwnd);
-                EmptyClipboard();
-                SetClipboardData(CF_BITMAP, hbmClip);
-                CloseClipboard();
-                Hide(); 
+                if (OpenClipboard(m_hwnd)) {
+                    EmptyClipboard();
+                    if (SetClipboardData(CF_BITMAP, hbmClip) != NULL) {
+                        keepBitmap = true;
+                    }
+                    CloseClipboard();
+                }
+                Hide();
             }
 
-            SelectObject(hdcMem, hbmOld);
+            if (!keepBitmap) {
+                DeleteObject(hbmClip);
+            }
             DeleteDC(hdcMem);
             ReleaseDC(NULL, hdcScreen);
         }
@@ -1240,6 +1277,12 @@ void OverlayWindow::OnMouseDown(int x, int y) {
                      
                      m_shapes.push_back(s);
                      if (m_hbmCachedBackground) { DeleteObject(m_hbmCachedBackground); m_hbmCachedBackground = NULL; }
+    if (m_hbmBackBuffer) {
+        DeleteObject(m_hbmBackBuffer);
+        m_hbmBackBuffer = NULL;
+        m_backBufferW = 0;
+        m_backBufferH = 0;
+    }
                      InvalidateRect(m_hwnd, NULL, FALSE);
                  }
             } else if (btnIndex == 3) { // PEN
@@ -1311,6 +1354,12 @@ void OverlayWindow::OnMouseDown(int x, int y) {
                     m_redoShapes.push_back(m_shapes.back());
                     m_shapes.pop_back();
                     if (m_hbmCachedBackground) { DeleteObject(m_hbmCachedBackground); m_hbmCachedBackground = NULL; }
+    if (m_hbmBackBuffer) {
+        DeleteObject(m_hbmBackBuffer);
+        m_hbmBackBuffer = NULL;
+        m_backBufferW = 0;
+        m_backBufferH = 0;
+    }
                     InvalidateRect(m_hwnd, NULL, FALSE);
                 }
             } else if (btnIndex == 9) { // REDO
@@ -1318,6 +1367,12 @@ void OverlayWindow::OnMouseDown(int x, int y) {
                     m_shapes.push_back(m_redoShapes.back());
                     m_redoShapes.pop_back();
                     if (m_hbmCachedBackground) { DeleteObject(m_hbmCachedBackground); m_hbmCachedBackground = NULL; }
+    if (m_hbmBackBuffer) {
+        DeleteObject(m_hbmBackBuffer);
+        m_hbmBackBuffer = NULL;
+        m_backBufferW = 0;
+        m_backBufferH = 0;
+    }
                     InvalidateRect(m_hwnd, NULL, FALSE);
                 }
             } else if (btnIndex == 10) { // COPY
@@ -1328,24 +1383,33 @@ void OverlayWindow::OnMouseDown(int x, int y) {
                     HDC hdcMem = CreateCompatibleDC(hdcScreen);
                     HBITMAP hbmClip = CreateCompatibleBitmap(hdcScreen, w, h);
                     HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, hbmClip);
-                    Graphics g(hdcMem);
-                    g.SetSmoothingMode(SmoothingModeAntiAlias);
-                    if (m_screenBitmap) {
-                        g.DrawImage(m_screenBitmap, 0, 0, selLeft, selTop, w, h, UnitPixel); 
+                    {
+                        Graphics g(hdcMem);
+                        g.SetSmoothingMode(SmoothingModeAntiAlias);
+                        if (m_screenBitmap) {
+                            g.DrawImage(m_screenBitmap, 0, 0, selLeft, selTop, w, h, UnitPixel);
+                        }
+                        g.TranslateTransform((REAL)-selLeft, (REAL)-selTop);
+                        for (const auto* shape : m_shapes) {
+                            const_cast<Shape*>(shape)->Draw(g);
+                        }
                     }
-                    g.TranslateTransform((REAL)-selLeft, (REAL)-selTop);
-                    for (const auto* shape : m_shapes) {
-                        const_cast<Shape*>(shape)->Draw(g);
-                    }
-                    BitBlt(hdcMem, 0, 0, w, h, hdcMem, 0, 0, SRCCOPY); 
-                    OpenClipboard(m_hwnd);
-                    EmptyClipboard();
-                    SetClipboardData(CF_BITMAP, hbmClip);
-                    CloseClipboard();
                     SelectObject(hdcMem, hbmOld);
+
+                    bool keepBitmap = false;
+                    if (OpenClipboard(m_hwnd)) {
+                        EmptyClipboard();
+                        if (SetClipboardData(CF_BITMAP, hbmClip) != NULL) {
+                            keepBitmap = true;
+                        }
+                        CloseClipboard();
+                    }
+                    if (!keepBitmap) {
+                        DeleteObject(hbmClip);
+                    }
                     DeleteDC(hdcMem);
                     ReleaseDC(NULL, hdcScreen);
-                    Hide(); 
+                    Hide();
                 }
              } else if (btnIndex == 11) { // SAVE
                 int w = selRight - selLeft;
@@ -1358,31 +1422,35 @@ void OverlayWindow::OnMouseDown(int x, int y) {
                         HDC hdcMem = CreateCompatibleDC(hdcScreen);
                         HBITMAP hbmClip = CreateCompatibleBitmap(hdcScreen, w, h);
                         HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, hbmClip);
-                        Graphics g(hdcMem);
-                        g.SetSmoothingMode(SmoothingModeAntiAlias);
-                        if (m_screenBitmap) {
-                            g.DrawImage(m_screenBitmap, 0, 0, selLeft, selTop, w, h, UnitPixel); 
+                        {
+                            Graphics g(hdcMem);
+                            g.SetSmoothingMode(SmoothingModeAntiAlias);
+                            if (m_screenBitmap) {
+                                g.DrawImage(m_screenBitmap, 0, 0, selLeft, selTop, w, h, UnitPixel);
+                            }
+                            g.TranslateTransform((REAL)-selLeft, (REAL)-selTop);
+                            for (const auto* shape : m_shapes) {
+                                const_cast<Shape*>(shape)->Draw(g);
+                            }
                         }
-                        g.TranslateTransform((REAL)-selLeft, (REAL)-selTop);
-                        for (const auto* shape : m_shapes) {
-                            const_cast<Shape*>(shape)->Draw(g);
-                        }
-                        BitBlt(hdcMem, 0, 0, w, h, hdcMem, 0, 0, SRCCOPY); 
-                        
+                        SelectObject(hdcMem, hbmOld);
+
                         CLSID encoderClsid;
                         std::wstring ext = L"jpg";
                         size_t pos = path.find_last_of(L".");
                         if (pos != std::wstring::npos) ext = path.substr(pos + 1);
                         std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-                        
+
                         if (ext == L"png") GetEncoderClsid(L"image/png", &encoderClsid);
                         else if (ext == L"bmp") GetEncoderClsid(L"image/bmp", &encoderClsid);
                         else GetEncoderClsid(L"image/jpeg", &encoderClsid);
-                        
-                        Bitmap bmp(hbmClip, NULL);
-                        bmp.Save(path.c_str(), &encoderClsid, NULL);
 
-                        SelectObject(hdcMem, hbmOld);
+                        {
+                            Bitmap bmp(hbmClip, NULL);
+                            bmp.Save(path.c_str(), &encoderClsid, NULL);
+                        }
+
+                        DeleteObject(hbmClip);
                         DeleteDC(hdcMem);
                         ReleaseDC(NULL, hdcScreen);
                         Hide();
@@ -1445,6 +1513,12 @@ void OverlayWindow::OnMouseDown(int x, int y) {
                 m_draggingShape = s;
                 m_lastMousePos = Point(x, y);
                 if (m_hbmCachedBackground) { DeleteObject(m_hbmCachedBackground); m_hbmCachedBackground = NULL; }
+    if (m_hbmBackBuffer) {
+        DeleteObject(m_hbmBackBuffer);
+        m_hbmBackBuffer = NULL;
+        m_backBufferW = 0;
+        m_backBufferH = 0;
+    }
                 return;
             }
         }
@@ -1745,15 +1819,26 @@ void OverlayWindow::OnKeyDown(UINT vkCode) {
         return;
     }
 
-    // Ctrl+Z for Undo
-    if (vkCode == 'Z') {
-        if (GetKeyState(VK_CONTROL) & 0x8000) {
-            if (!m_shapes.empty()) {
-                delete m_shapes.back();
-                m_shapes.pop_back();
-                InvalidateRect(m_hwnd, NULL, FALSE);
-            }
+    // Ctrl+Z for Undo (move into redo stack)
+    if (vkCode == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        if (!m_shapes.empty()) {
+            m_redoShapes.push_back(m_shapes.back());
+            m_shapes.pop_back();
+            if (m_hbmCachedBackground) { DeleteObject(m_hbmCachedBackground); m_hbmCachedBackground = NULL; }
+            InvalidateRect(m_hwnd, NULL, FALSE);
         }
+        return;
+    }
+
+    // Ctrl+Y for Redo
+    if (vkCode == 'Y' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        if (!m_redoShapes.empty()) {
+            m_shapes.push_back(m_redoShapes.back());
+            m_redoShapes.pop_back();
+            if (m_hbmCachedBackground) { DeleteObject(m_hbmCachedBackground); m_hbmCachedBackground = NULL; }
+            InvalidateRect(m_hwnd, NULL, FALSE);
+        }
+        return;
     }
 }
 
@@ -1787,6 +1872,10 @@ void InitTrayIcon(HWND hwnd, HINSTANCE hInstance) {
 
 void RemoveTrayIcon() {
     Shell_NotifyIcon(NIM_DELETE, &nid);
+    if (nid.hIcon) {
+        DestroyIcon(nid.hIcon);
+        nid.hIcon = NULL;
+    }
 }
 
 // --- Main Entry Point ---
@@ -1797,9 +1886,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow
 {
     DpiHelper::EnablePerMonitorDpiAwareness();
 
+    HANDLE hSingleInstanceMutex = CreateMutexW(NULL, TRUE, L"Local\\GravityScreenSnapTool_SingleInstance");
+    if (hSingleInstanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND hExisting = FindWindowW(L"GravityScreenCaptureHost", NULL);
+        if (hExisting) {
+            ShowWindow(hExisting, SW_SHOW);
+            SetWindowPos(hExisting, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            SetForegroundWindow(hExisting);
+        }
+        CloseHandle(hSingleInstanceMutex);
+        return 0;
+    }
+
     GdiplusStartupInput gdiplusStartupInput;
     Status status = GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, NULL);
-    if (status != Ok) return -1;
+    if (status != Ok) {
+        if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
+        return -1;
+    }
 
     // Init Common Controls for Tooltips
     INITCOMMONCONTROLSEX icex;
@@ -1873,10 +1977,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow
         DispatchMessage(&msg);
     }
 
+    g_recorder.Stop();
+    delete g_pRecToolbar;
+    g_pRecToolbar = nullptr;
     delete g_pCountdown;
     g_pCountdown = nullptr;
     delete g_pOverlay;
     GdiplusShutdown(gdiplusToken);
+    if (hSingleInstanceMutex) CloseHandle(hSingleInstanceMutex);
     return 0;
 }
 

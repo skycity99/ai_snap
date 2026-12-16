@@ -71,6 +71,7 @@ private:
 
     // DXGI
     bool InitDXGI();
+    bool ReinitDuplication();
     HRESULT CaptureFrame(ID3D11Texture2D** ppTex, long long& timePts);
     
     // Media Foundation
@@ -100,10 +101,15 @@ private:
     DWORD m_audioStreamIndex;
     
     long long m_startTime;
-    long long m_pauseStartTime;
-    long long m_totalPausedDuration;
+    std::atomic<long long> m_pauseStartTime;
+    std::atomic<long long> m_totalPausedDuration;
     
     ID3D11Texture2D* m_cachedFrame;
+    ID3D11Texture2D* m_stagingTex;
+    int m_videoWidth;
+    int m_videoHeight;
+    bool m_mfInitialized;
+    bool m_comInitialized;
     
     // Audio PTS
     long long m_audioPts;

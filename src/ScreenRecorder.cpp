@@ -69,10 +69,12 @@ ScreenRecorder::ScreenRecorder()
       m_audioEnumerator(NULL), m_audioDevice(NULL), m_audioClient(NULL),
       m_audioCaptureClient(NULL), m_mixFormat(NULL),
       m_micDevice(NULL), m_micClient(NULL), m_micCaptureClient(NULL),
-      m_lastVideoPts(0), m_cachedFrame(NULL),
+      m_lastVideoPts(0), m_audioPts(0), m_cachedFrame(NULL), m_stagingTex(NULL),
+      m_videoWidth(0), m_videoHeight(0),
+      m_mfInitialized(false), m_comInitialized(false),
       m_deviceManager(NULL), m_resetToken(0)
 {
-    // Removed global Init. Will do in Start 
+    ZeroMemory(&m_outputDesc, sizeof(m_outputDesc));
 }
 
 ScreenRecorder::~ScreenRecorder() {
@@ -83,23 +85,35 @@ ScreenRecorder::~ScreenRecorder() {
 bool ScreenRecorder::Start(const RecorderConfig& config) {
     if (m_isRecording) return false;
 
-    // Initialize COM/MF here to ensure thread affinity and order
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED); // Use MTA for audio/video threads
-    MFStartup(MF_VERSION);
+    // UI thread is STA; only uninitialize if CoInitializeEx succeeded here
+    HRESULT hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    m_comInitialized = SUCCEEDED(hrCom);
+
+    HRESULT hrMf = MFStartup(MF_VERSION);
+    m_mfInitialized = SUCCEEDED(hrMf);
+    if (!m_mfInitialized) {
+        if (m_comInitialized) {
+            CoUninitialize();
+            m_comInitialized = false;
+        }
+        return false;
+    }
 
     m_config = config;
     m_isRecording = true;
     m_isPaused = false;
     m_stopRequested = false;
-    m_totalPausedDuration = 0;
-    m_totalPausedDuration = 0;
+    m_pauseStartTime.store(0);
+    m_totalPausedDuration.store(0);
     m_lastVideoPts = 0;
     m_audioPts = 0;
+    m_videoWidth = 0;
+    m_videoHeight = 0;
 
     Log("Starting Recording...");
     Log("Output: " + std::string(m_config.outputPath.begin(), m_config.outputPath.end()));
     Log("Codec: " + std::string(m_config.codec == Codec_HEVC ? "HEVC" : "H.264"));
-    Log("Inlcude Audio: " + std::to_string(m_config.includeAudio));
+    Log("Include Audio: " + std::to_string(m_config.includeAudio));
     Log("Is Region: " + std::to_string(m_config.isRegion));
     if (m_config.isRegion) {
         Log("Region: " + std::to_string(m_config.regionRect.left) + "," + std::to_string(m_config.regionRect.top) + " - " + std::to_string(m_config.regionRect.right) + "," + std::to_string(m_config.regionRect.bottom));
@@ -109,6 +123,8 @@ bool ScreenRecorder::Start(const RecorderConfig& config) {
         Log("Failed to Init DXGI");
         Cleanup();
         m_isRecording = false;
+        if (m_mfInitialized) { MFShutdown(); m_mfInitialized = false; }
+        if (m_comInitialized) { CoUninitialize(); m_comInitialized = false; }
         return false;
     }
 
@@ -116,6 +132,8 @@ bool ScreenRecorder::Start(const RecorderConfig& config) {
         Log("Failed to Init SinkWriter");
         Cleanup();
         m_isRecording = false;
+        if (m_mfInitialized) { MFShutdown(); m_mfInitialized = false; }
+        if (m_comInitialized) { CoUninitialize(); m_comInitialized = false; }
         return false;
     }
 
@@ -145,22 +163,28 @@ void ScreenRecorder::Stop() {
     Cleanup();
     m_isRecording = false;
     
-    MFShutdown();
-    CoUninitialize();
+    if (m_mfInitialized) {
+        MFShutdown();
+        m_mfInitialized = false;
+    }
+    if (m_comInitialized) {
+        CoUninitialize();
+        m_comInitialized = false;
+    }
     Log("Stopped.");
 }
 
 void ScreenRecorder::Pause() {
     if (m_isRecording && !m_isPaused) {
+        m_pauseStartTime.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
         m_isPaused = true;
-        m_pauseStartTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     }
 }
 
 void ScreenRecorder::Resume() {
     if (m_isRecording && m_isPaused) {
         long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        m_totalPausedDuration += (now - m_pauseStartTime);
+        m_totalPausedDuration.fetch_add(now - m_pauseStartTime.load());
         m_isPaused = false;
     }
 }
@@ -168,9 +192,9 @@ void ScreenRecorder::Resume() {
 long long ScreenRecorder::GetDurationMs() const {
     if (!m_isRecording) return 0;
     long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    long long paused = m_totalPausedDuration;
+    long long paused = m_totalPausedDuration.load();
     if (m_isPaused) {
-        paused += (now - m_pauseStartTime);
+        paused += (now - m_pauseStartTime.load());
     }
     return (now - m_startTime - paused);
 }
@@ -189,10 +213,12 @@ long long ScreenRecorder::GetFileSize() const {
 }
 
 void ScreenRecorder::Cleanup() {
+    SafeRelease(&m_sinkWriter);
     SafeRelease(&m_duplication);
+    SafeRelease(&m_stagingTex);
+    SafeRelease(&m_cachedFrame);
     SafeRelease(&m_d3dContext);
     SafeRelease(&m_d3dDevice);
-    SafeRelease(&m_cachedFrame);
     
     // Audio
     if (m_mixFormat) {
@@ -300,6 +326,42 @@ bool ScreenRecorder::InitDXGI() {
     return true;
 }
 
+bool ScreenRecorder::ReinitDuplication() {
+    SafeRelease(&m_duplication);
+    if (!m_d3dDevice) return false;
+
+    IDXGIDevice* pDxgiDevice = NULL;
+    HRESULT hr = m_d3dDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&pDxgiDevice);
+    if (FAILED(hr) || !pDxgiDevice) return false;
+
+    IDXGIAdapter* pAdapter = NULL;
+    hr = pDxgiDevice->GetAdapter(&pAdapter);
+    SafeRelease(&pDxgiDevice);
+    if (FAILED(hr) || !pAdapter) return false;
+
+    IDXGIOutput* pOutput = NULL;
+    bool reinitOk = false;
+    for (UINT j = 0; pAdapter->EnumOutputs(j, &pOutput) != DXGI_ERROR_NOT_FOUND; ++j) {
+        DXGI_OUTPUT_DESC desc;
+        pOutput->GetDesc(&desc);
+        if (desc.Monitor == m_outputDesc.Monitor) {
+            IDXGIOutput1* pOut1 = NULL;
+            if (SUCCEEDED(pOutput->QueryInterface(__uuidof(IDXGIOutput1), (void**)&pOut1)) && pOut1) {
+                hr = pOut1->DuplicateOutput(m_d3dDevice, &m_duplication);
+                SafeRelease(&pOut1);
+                if (SUCCEEDED(hr) && m_duplication) {
+                    reinitOk = true;
+                }
+            }
+            SafeRelease(&pOutput);
+            break;
+        }
+        SafeRelease(&pOutput);
+    }
+    SafeRelease(&pAdapter);
+    return reinitOk;
+}
+
 bool ScreenRecorder::InitSinkWriter() {
     HRESULT hr = S_OK;
     
@@ -355,15 +417,31 @@ bool ScreenRecorder::InitSinkWriter() {
     
     int width, height;
     if (m_config.isRegion) {
+        // Clamp region to the captured monitor bounds so encoder frame size always matches
+        if (m_config.regionRect.left < m_outputDesc.DesktopCoordinates.left)
+            m_config.regionRect.left = m_outputDesc.DesktopCoordinates.left;
+        if (m_config.regionRect.top < m_outputDesc.DesktopCoordinates.top)
+            m_config.regionRect.top = m_outputDesc.DesktopCoordinates.top;
+        if (m_config.regionRect.right > m_outputDesc.DesktopCoordinates.right)
+            m_config.regionRect.right = m_outputDesc.DesktopCoordinates.right;
+        if (m_config.regionRect.bottom > m_outputDesc.DesktopCoordinates.bottom)
+            m_config.regionRect.bottom = m_outputDesc.DesktopCoordinates.bottom;
+
         width = m_config.regionRect.right - m_config.regionRect.left;
         height = m_config.regionRect.bottom - m_config.regionRect.top;
     } else {
         width = m_outputDesc.DesktopCoordinates.right - m_outputDesc.DesktopCoordinates.left;
         height = m_outputDesc.DesktopCoordinates.bottom - m_outputDesc.DesktopCoordinates.top;
     }
-    // Ensure 16-align for safe encoding? At least 2.
     if (width % 2 != 0) width--;
     if (height % 2 != 0) height--;
+    if (width < 2 || height < 2) {
+        Log("Invalid recording dimensions");
+        SafeRelease(&pSinkWriter);
+        return false;
+    }
+    m_videoWidth = width;
+    m_videoHeight = height;
 
     MFSetAttributeSize(pMediaTypeOut, MF_MT_FRAME_SIZE, width, height);
     MFSetAttributeRatio(pMediaTypeOut, MF_MT_FRAME_RATE, m_config.videoFps, 1);
@@ -396,40 +474,44 @@ bool ScreenRecorder::InitSinkWriter() {
         }
         
         if (SUCCEEDED(hr) && m_mixFormat) {
-            IMFMediaType* pAudioOut = NULL;
-            MFCreateMediaType(&pAudioOut);
-            pAudioOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-            
+            auto ConfigureAudioStream = [&](GUID audioSubtype) -> HRESULT {
+                IMFMediaType* pAudioOut = NULL;
+                MFCreateMediaType(&pAudioOut);
+                pAudioOut->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                pAudioOut->SetGUID(MF_MT_SUBTYPE, audioSubtype);
+                pAudioOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, m_mixFormat->nChannels);
+
+                UINT32 sampleRate = m_mixFormat->nSamplesPerSec;
+                if (sampleRate == 0) sampleRate = 44100;
+                pAudioOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate);
+                pAudioOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+                pAudioOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, m_config.audioBitrate / 8);
+
+                HRESULT hRes = pSinkWriter->AddStream(pAudioOut, &m_audioStreamIndex);
+                SafeRelease(&pAudioOut);
+                if (FAILED(hRes)) return hRes;
+
+                IMFMediaType* pAudioIn = NULL;
+                MFCreateMediaType(&pAudioIn);
+                MFInitMediaTypeFromWaveFormatEx(pAudioIn, m_mixFormat, sizeof(WAVEFORMATEX) + m_mixFormat->cbSize);
+                hRes = pSinkWriter->SetInputMediaType(m_audioStreamIndex, pAudioIn, NULL);
+                SafeRelease(&pAudioIn);
+                return hRes;
+            };
+
             GUID audioSubtype = MFAudioFormat_AAC;
             if (m_config.audioCodec == Codec_Opus) audioSubtype = MFAudioFormat_Opus;
             else if (m_config.audioCodec == Codec_FLAC) audioSubtype = MFAudioFormat_FLAC;
-            
-            pAudioOut->SetGUID(MF_MT_SUBTYPE, audioSubtype);
-            pAudioOut->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, m_mixFormat->nChannels);
-            
-            // Match Input Sample Rate to avoid implicit resampling issues (causing slow/fast audio)
-            UINT32 sampleRate = m_mixFormat->nSamplesPerSec;
-            if (sampleRate == 0) sampleRate = 44100; // Safety
-            
-            pAudioOut->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate); 
-            pAudioOut->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-            pAudioOut->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, m_config.audioBitrate / 8); 
-            
-            hr = pSinkWriter->AddStream(pAudioOut, &m_audioStreamIndex);
-            SafeRelease(&pAudioOut);
-            
-            if (SUCCEEDED(hr)) {
-                 IMFMediaType* pAudioIn = NULL;
-                 MFCreateMediaType(&pAudioIn);
-                 
-                 MFInitMediaTypeFromWaveFormatEx(pAudioIn, m_mixFormat, sizeof(WAVEFORMATEX) + m_mixFormat->cbSize);
-                 
-                 hr = pSinkWriter->SetInputMediaType(m_audioStreamIndex, pAudioIn, NULL);
-                 SafeRelease(&pAudioIn);
-                 
-                 if (FAILED(hr)) {
-                     Log("Failed to Set Audio Input Media Type");
-                 }
+
+            hr = ConfigureAudioStream(audioSubtype);
+            if (FAILED(hr) && audioSubtype != MFAudioFormat_AAC) {
+                LogHr("Requested audio codec unsupported in MP4 SinkWriter, falling back to AAC", hr);
+                hr = ConfigureAudioStream(MFAudioFormat_AAC);
+            }
+            if (FAILED(hr)) {
+                LogHr("Failed to configure Audio Stream", hr);
+                SafeRelease(&pSinkWriter);
+                return false;
             }
         }
     }
@@ -471,23 +553,34 @@ void ScreenRecorder::RecordingLoop() {
         ID3D11Texture2D* pTex = NULL;
         long long pts = 0;
         
-        // Timeout: Adaptive based on FPS. E.g. 5ms for 60fps, 10ms for 30fps.
-        // Actually, safer to poll faster (e.g. 5ms) to catch frames early.
-        UINT timeout = 5; 
+        // Timeout: Adaptive based on FPS.
+        UINT timeout = 5;
         if (m_config.videoFps <= 30) timeout = 15;
-        
+
+        if (!m_duplication) {
+            if (!ReinitDuplication()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
+            }
+        }
+
         DXGI_OUTDUPL_FRAME_INFO frameInfo;
         IDXGIResource* desktopResource = NULL;
         HRESULT hr = m_duplication->AcquireNextFrame(timeout, &frameInfo, &desktopResource);
-        
+
+        if (hr == DXGI_ERROR_ACCESS_LOST) {
+            Log("DXGI_ERROR_ACCESS_LOST, attempting duplication re-init...");
+            SafeRelease(&desktopResource);
+            ReinitDuplication();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+
         // Calculate PTS based on Wall Clock (Time since Start - Paused)
         auto now = std::chrono::high_resolution_clock::now();
         long long elapsed100ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - startInfo).count() / 100;
-        
-        // Adjust for pauses (approximate, since m_totalPausedDuration is ms)
-        long long paused100ns = m_totalPausedDuration * 10000;
+        long long paused100ns = m_totalPausedDuration.load() * 10000;
         mfTime = elapsed100ns - paused100ns;
-        
         if (mfTime < m_lastVideoPts) mfTime = m_lastVideoPts + 1000; // Monotonic safety check
 
         bool frameCaptured = false;
@@ -574,9 +667,28 @@ void ScreenRecorder::AudioLoop() {
     // Optimization: Use a circular buffer or deque if perf needed, but vector erase(begin) is OK for small audio chunks.
     
     while (!m_stopRequested) {
-        if (m_isPaused || m_isPaused) { 
-             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-             continue;
+        if (m_isPaused) {
+            // Drain captured audio packets during pause to avoid burst/desync on resume
+            auto DrainClient = [](IAudioCaptureClient* pCap) {
+                if (!pCap) return;
+                UINT32 nextSz = 0;
+                while (SUCCEEDED(pCap->GetNextPacketSize(&nextSz)) && nextSz > 0) {
+                    BYTE* pData = NULL;
+                    UINT32 numFrames = 0;
+                    DWORD flags = 0;
+                    if (SUCCEEDED(pCap->GetBuffer(&pData, &numFrames, &flags, NULL, NULL))) {
+                        pCap->ReleaseBuffer(numFrames);
+                    } else {
+                        break;
+                    }
+                }
+            };
+            DrainClient(m_audioCaptureClient);
+            DrainClient(m_micCaptureClient);
+            sysQueue.clear();
+            micQueue.clear();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
         }
 
         bool hasData = false;
@@ -777,7 +889,7 @@ void ScreenRecorder::AudioLoop() {
         }
         
         if (!hasData) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
     
@@ -794,89 +906,97 @@ void ScreenRecorder::AudioLoop() {
 
 
 HRESULT ScreenRecorder::WriteVideoSample(ID3D11Texture2D* pTex, long long timePts) {
-    if (!m_sinkWriter) return E_FAIL;
+    if (!m_sinkWriter || !pTex || m_videoWidth <= 0 || m_videoHeight <= 0) return E_FAIL;
 
-    ID3D11Texture2D* stagingTex = NULL;
     D3D11_TEXTURE2D_DESC desc;
     pTex->GetDesc(&desc);
-    
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    desc.MiscFlags = 0;
-    
-    HRESULT hr = m_d3dDevice->CreateTexture2D(&desc, NULL, &stagingTex);
-    if (FAILED(hr)) return hr;
 
-    m_d3dContext->CopyResource(stagingTex, pTex);
-    
+    if (m_stagingTex) {
+        D3D11_TEXTURE2D_DESC stDesc;
+        m_stagingTex->GetDesc(&stDesc);
+        if (stDesc.Width != desc.Width || stDesc.Height != desc.Height || stDesc.Format != desc.Format) {
+            SafeRelease(&m_stagingTex);
+        }
+    }
+
+    if (!m_stagingTex) {
+        D3D11_TEXTURE2D_DESC stDesc = desc;
+        stDesc.Usage = D3D11_USAGE_STAGING;
+        stDesc.BindFlags = 0;
+        stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        stDesc.MiscFlags = 0;
+        HRESULT hrCreate = m_d3dDevice->CreateTexture2D(&stDesc, NULL, &m_stagingTex);
+        if (FAILED(hrCreate)) return hrCreate;
+    }
+
+    m_d3dContext->CopyResource(m_stagingTex, pTex);
+
     D3D11_MAPPED_SUBRESOURCE map;
-    hr = m_d3dContext->Map(stagingTex, 0, D3D11_MAP_READ, 0, &map);
+    HRESULT hr = m_d3dContext->Map(m_stagingTex, 0, D3D11_MAP_READ, 0, &map);
     if (FAILED(hr)) {
-        SafeRelease(&stagingTex);
         return hr;
     }
 
-    int srcW = desc.Width;
-    int srcH = desc.Height;
-    int tgtX = 0, tgtY = 0, tgtW = srcW, tgtH = srcH;
-    
+    int srcW = (int)desc.Width;
+    int srcH = (int)desc.Height;
+    int tgtX = 0, tgtY = 0;
+
     if (m_config.isRegion) {
         tgtX = m_config.regionRect.left - m_outputDesc.DesktopCoordinates.left;
         tgtY = m_config.regionRect.top - m_outputDesc.DesktopCoordinates.top;
-        tgtW = m_config.regionRect.right - m_config.regionRect.left;
-        tgtH = m_config.regionRect.bottom - m_config.regionRect.top;
-        
         if (tgtX < 0) tgtX = 0;
         if (tgtY < 0) tgtY = 0;
-        if (tgtX + tgtW > srcW) tgtW = srcW - tgtX;
-        if (tgtY + tgtH > srcH) tgtH = srcH - tgtY;
     }
-    
+
+    int copyW = (std::min)(m_videoWidth, srcW - tgtX);
+    int copyH = (std::min)(m_videoHeight, srcH - tgtY);
+    if (copyW < 0) copyW = 0;
+    if (copyH < 0) copyH = 0;
+
     IMFSample* pSample = NULL;
     IMFMediaBuffer* pBuffer = NULL;
-    
-    // Width * 4
-    const DWORD cbWidth = 4 * tgtW;
-    const DWORD cbBuffer = cbWidth * tgtH;
-    
-    MFCreateMemoryBuffer(cbBuffer, &pBuffer);
-    
-    BYTE* pData = NULL;
-    pBuffer->Lock(&pData, NULL, NULL);
-    
-    BYTE* src = (BYTE*)map.pData;
 
-    // Direct copy (Top-Down to Top-Down)
-    // Most encoders and standard viewports expect Top-Down if the Stride is positive.
-    // D3D11 Map RowPitch is usually valid.
-    for (int y = 0; y < tgtH; y++) {
-        memcpy(pData + y * cbWidth, src + (tgtY + y) * map.RowPitch + (tgtX * 4), cbWidth);
+    const DWORD cbStride = 4 * (DWORD)m_videoWidth;
+    const DWORD cbBuffer = cbStride * (DWORD)m_videoHeight;
+    const DWORD cbCopy = 4 * (DWORD)copyW;
+
+    hr = MFCreateMemoryBuffer(cbBuffer, &pBuffer);
+    if (FAILED(hr) || !pBuffer) {
+        m_d3dContext->Unmap(m_stagingTex, 0);
+        return FAILED(hr) ? hr : E_FAIL;
     }
-    
-    pBuffer->Unlock();
-    m_d3dContext->Unmap(stagingTex, 0);
-    SafeRelease(&stagingTex);
+
+    BYTE* pData = NULL;
+    hr = pBuffer->Lock(&pData, NULL, NULL);
+    if (SUCCEEDED(hr) && pData) {
+        if (copyW < m_videoWidth || copyH < m_videoHeight) {
+            memset(pData, 0, cbBuffer);
+        }
+        BYTE* src = (BYTE*)map.pData;
+        for (int y = 0; y < copyH; y++) {
+            memcpy(pData + y * cbStride, src + (tgtY + y) * map.RowPitch + (tgtX * 4), cbCopy);
+        }
+        pBuffer->Unlock();
+    }
+    m_d3dContext->Unmap(m_stagingTex, 0);
 
     pBuffer->SetCurrentLength(cbBuffer);
-    
+
     MFCreateSample(&pSample);
     pSample->AddBuffer(pBuffer);
     pSample->SetSampleTime(timePts);
-    pSample->SetSampleDuration(333333); 
-    
+    long long frameDur = 10000000LL / (m_config.videoFps > 0 ? m_config.videoFps : 30);
+    pSample->SetSampleDuration(frameDur);
+
     hr = m_sinkWriter->WriteSample(m_videoStreamIndex, pSample);
-    
+
     if (FAILED(hr)) {
         LogHr("m_sinkWriter->WriteSample Failed", hr);
-    } 
-    // else {
-    //    Log("Frame Written: " + std::to_string(timePts)); 
-    // }
-    
+    }
+
     SafeRelease(&pBuffer);
     SafeRelease(&pSample);
-    
+
     return hr;
 }
 
@@ -1005,26 +1125,23 @@ bool ScreenRecorder::InitAudio(bool useSystem, bool useMic) {
                      else if (useSystem && m_mixFormat) {
                          WAVEFORMATEX* closest = NULL;
                          hr = m_micClient->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, m_mixFormat, &closest);
+                         if (closest) {
+                             CoTaskMemFree(closest);
+                             closest = NULL;
+                         }
                          if (hr == S_OK) {
                              Log("Mic supports System Format natively.");
-                             CoTaskMemFree(micFormat); // Free original
-                             micFormat = m_mixFormat; // Point to System Format (Do not free this pointer as it's owned by m_mixFormat or System Client?)
-                             // Wait, correct logic:
-                             // If we use m_mixFormat, we pass m_mixFormat to Initialize.
-                             pFormatToUse = m_mixFormat;
-                             micFormat = NULL; // We don't own it anymore (it's m_mixFormat).
                          } else {
-                             Log("Mic does NOT support System Format. Attempting Auto-Resample.");
-                             CoTaskMemFree(micFormat); // Free original
-                             micFormat = m_mixFormat; 
-                             pFormatToUse = m_mixFormat;
-                             micFormat = NULL;
+                             Log("Mic does NOT support System Format. Enabling WASAPI Auto-Resample.");
                          }
+                         CoTaskMemFree(micFormat);
+                         pFormatToUse = m_mixFormat;
+                         micFormat = NULL;
                      }
 
                      if (pFormatToUse) {
-                         // Use 10ms buffer (100000 hns)
-                         hr = m_micClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10000000, 0, pFormatToUse, NULL); 
+                         DWORD micFlags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                         hr = m_micClient->Initialize(AUDCLNT_SHAREMODE_SHARED, micFlags, 10000000, 0, pFormatToUse, NULL);
                          if (FAILED(hr)) {
                              LogHr("Failed to Initialize Mic Client", hr);
                          } else {
