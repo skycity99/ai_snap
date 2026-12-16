@@ -1,0 +1,12 @@
+#include "resource.h"
+
+IDR_PNG_FRAME      RCDATA "../icon/icon_2_picture_frame.png"
+IDR_PNG_TREE       RCDATA "../icon/icon_1_selection_tree.png"
+IDR_PNG_CLOCK      RCDATA "../icon/icon_4_clock.png"
+IDR_PNG_SEL_CLOCK  RCDATA "../icon/icon_3_selection_clock.png"
+IDR_PNG_CAMERA     RCDATA "../icon/icon_5_camera.png"
+IDR_PNG_SEL_CAMERA RCDATA "../icon/icon_6_selection_camera.png"
+IDR_PNG_PENCILS    RCDATA "../icon/icon_7_crossed_pencils.png"
+IDR_PNG_SYS_CAMERA RCDATA "../icon/sys_camera.png"
+
+IDI_APP_ICON       ICON   "../icon/sys_camera.ico"

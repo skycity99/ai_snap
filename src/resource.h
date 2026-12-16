@@ -1,0 +1,9 @@
+#define IDR_PNG_FRAME      101
+#define IDR_PNG_TREE       102
+#define IDR_PNG_CLOCK      103
+#define IDR_PNG_SEL_CLOCK  104
+#define IDR_PNG_CAMERA     105
+#define IDR_PNG_SEL_CAMERA 106
+#define IDR_PNG_PENCILS    107
+#define IDR_PNG_SYS_CAMERA 108
+#define IDI_APP_ICON       109
