@@ -1,0 +1,31 @@
+# Build outputs & MSVC intermediates
+bin/
+obj/
+*.obj
+*.res
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.tlog
+build_log.txt
+
+# Debug logs & local captures
+recording_debug.log
+overlay_debug.txt
+*.log
+snap/
+
+# Raw icon archives & draft assets (keep app.rc-referenced icon/*.png and sys_camera.ico)
+icon/*.zip
+icon/Gemini_Generated_Image_*.png
+icon/*gimp*
+
+# IDE, Editor & OS files
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini

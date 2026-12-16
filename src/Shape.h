@@ -99,7 +99,7 @@ struct ShapeArrow : public Shape {
     void Draw(Graphics& graphics) override {
         Pen pen(color, width);
         pen.SetDashStyle(style);
-        AdjustableArrowCap arrowCap(width * 2 + 2, width * 2 + 2, true);
+        AdjustableArrowCap arrowCap(5.0f, 4.2f, true);
         pen.SetCustomEndCap(&arrowCap);
         graphics.DrawLine(&pen, start, end);
     }

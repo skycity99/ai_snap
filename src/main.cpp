@@ -40,6 +40,35 @@ RecordingToolbar* g_pRecToolbar = nullptr;
 CountdownOverlay* g_pCountdown = nullptr;
 std::vector<Gdiplus::Image*> g_toolbarIcons;
 
+// --- GDI+ Rounded Rectangle Helpers ---
+
+static void AddRoundedRectPath(GraphicsPath& path, const RectF& rect, REAL radius) {
+    if (radius <= 0.5f) {
+        path.AddRectangle(rect);
+        return;
+    }
+    REAL maxR = (std::min)(rect.Width, rect.Height) * 0.5f;
+    REAL r = (std::min)(radius, maxR);
+    REAL d = r * 2.0f;
+    path.AddArc(rect.X, rect.Y, d, d, 180.0f, 90.0f);
+    path.AddArc(rect.X + rect.Width - d, rect.Y, d, d, 270.0f, 90.0f);
+    path.AddArc(rect.X + rect.Width - d, rect.Y + rect.Height - d, d, d, 0.0f, 90.0f);
+    path.AddArc(rect.X, rect.Y + rect.Height - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+static void FillRoundedRect(Graphics& g, const Brush* brush, const RectF& rect, REAL radius) {
+    GraphicsPath path;
+    AddRoundedRectPath(path, rect, radius);
+    g.FillPath(brush, &path);
+}
+
+static void DrawRoundedRect(Graphics& g, const Pen* pen, const RectF& rect, REAL radius) {
+    GraphicsPath path;
+    AddRoundedRectPath(path, rect, radius);
+    g.DrawPath(pen, &path);
+}
+
 // --- OverlayWindow Declaration ---
 
 class OverlayWindow {
@@ -71,6 +100,8 @@ private:
     void RefreshVirtualScreenBounds();
     UINT GetSelectionMonitorDpi() const;
     RECT GetSmartToolbarRect();
+    RectF GetToolbarButtonRect(int index, const RECT& tbRect, UINT monDpi) const;
+    int HitTestToolbarButton(int x, int y, const RECT& tbRect, UINT monDpi) const;
     POINT GetDominantMonitorCenter();
 
 private:
@@ -518,13 +549,45 @@ UINT OverlayWindow::GetSelectionMonitorDpi() const {
     return DpiHelper::GetMonitorDpi(hMon);
 }
 
+RectF OverlayWindow::GetToolbarButtonRect(int index, const RECT& tbRect, UINT monDpi) const {
+    int padX = DpiHelper::Scale(6, monDpi);
+    int padY = DpiHelper::Scale(5, monDpi);
+    int btnW = DpiHelper::Scale(38, monDpi);
+    int btnH = DpiHelper::Scale(34, monDpi);
+    int divW = DpiHelper::Scale(9, monDpi);
+
+    int groupsBefore = 0;
+    if (index > 4) groupsBefore++; // After Arrow
+    if (index > 7) groupsBefore++; // After Style
+    if (index > 9) groupsBefore++; // After Redo
+
+    float x = (REAL)(tbRect.left + padX + index * btnW + groupsBefore * divW);
+    float y = (REAL)(tbRect.top + padY);
+    return RectF(x, y, (REAL)btnW, (REAL)btnH);
+}
+
+int OverlayWindow::HitTestToolbarButton(int x, int y, const RECT& tbRect, UINT monDpi) const {
+    for (int i = 0; i < 13; ++i) {
+        RectF r = GetToolbarButtonRect(i, tbRect, monDpi);
+        if ((REAL)x >= r.X && (REAL)x < r.X + r.Width &&
+            (REAL)y >= r.Y && (REAL)y < r.Y + r.Height) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 RECT OverlayWindow::GetSmartToolbarRect() {
     UINT monDpi = GetSelectionMonitorDpi();
     int btnCount = 13;
-    int btnW = DpiHelper::Scale(48, monDpi);
-    int tbW = btnW * btnCount;
-    int tbH = DpiHelper::Scale(42, monDpi);
-    int gap = DpiHelper::Scale(8, monDpi);
+    int padX = DpiHelper::Scale(6, monDpi);
+    int padY = DpiHelper::Scale(5, monDpi);
+    int btnW = DpiHelper::Scale(38, monDpi);
+    int btnH = DpiHelper::Scale(34, monDpi);
+    int divW = DpiHelper::Scale(9, monDpi);
+    int tbW = padX * 2 + btnCount * btnW + 3 * divW;
+    int tbH = padY * 2 + btnH;
+    int gap = DpiHelper::Scale(10, monDpi);
 
     // Selection in Screen Coordinates
     int selLeft = (std::min)(m_selectionRect.left, m_selectionRect.right) + m_virtualScreenX;
@@ -752,8 +815,11 @@ void OverlayWindow::OnPaint(HDC hdc) {
             }
             if (badgeX < 4.0f) badgeX = 4.0f;
 
-            SolidBrush badgeBg(Color(215, 24, 24, 28));
-            graphics.FillRectangle(&badgeBg, badgeX, badgeY, badgeW, badgeH);
+            SolidBrush badgeBg(Color(225, 24, 26, 32));
+            RectF badgeRect(badgeX, badgeY, badgeW, badgeH);
+            FillRoundedRect(graphics, &badgeBg, badgeRect, DpiHelper::ScaleF(6.0f, monDpi));
+            Pen badgeBorder(Color(70, 255, 255, 255), DpiHelper::ScaleF(1.0f, monDpi));
+            DrawRoundedRect(graphics, &badgeBorder, badgeRect, DpiHelper::ScaleF(6.0f, monDpi));
             SolidBrush badgeText(Color(255, 255, 255, 255));
             graphics.DrawString(dimBuf, -1, &dimFont, PointF(badgeX + padX, badgeY + padY), &badgeText);
         }
@@ -783,7 +849,7 @@ void OverlayWindow::OnPaint(HDC hdc) {
     
     if (showToolbar) {
         int btnCount = 13;
-        
+
         RECT tbRect = GetSmartToolbarRect();
         int tbX = tbRect.left;
         int tbY = tbRect.top;
@@ -791,109 +857,191 @@ void OverlayWindow::OnPaint(HDC hdc) {
         int tbH = tbRect.bottom - tbRect.top;
 
         float s = DpiHelper::ScaleF(1.0f, monDpi);
+        float cardRadius = 10.0f * s;
+        float btnRadius = 6.0f * s;
+        RectF cardRect((REAL)tbX, (REAL)tbY, (REAL)tbW, (REAL)tbH);
 
-        // Draw Toolbar Background
-        SolidBrush tbBg(Color(255, 255, 255, 255));
-        graphics.FillRectangle(&tbBg, tbX, tbY, tbW, tbH);
-        
-        Pen tbBorder(Color(255, 200, 200, 200), DpiHelper::ScaleF(1.0f, monDpi));
-        graphics.DrawRectangle(&tbBorder, tbX, tbY, tbW, tbH);
+        // Soft multi-layer drop shadow
+        for (int layer = 3; layer >= 1; --layer) {
+            RectF shRect = cardRect;
+            shRect.Offset(0.0f, (REAL)layer * 1.5f * s);
+            shRect.Inflate((REAL)layer * 1.2f * s, (REAL)layer * 1.2f * s);
+            SolidBrush shBrush(Color((BYTE)(18 - layer * 4), 0, 0, 0));
+            FillRoundedRect(graphics, &shBrush, shRect, cardRadius + layer * s);
+        }
 
-        int btnW = tbW / btnCount;
-        
+        // Modern floating card backdrop & subtle border
+        SolidBrush tbBg(Color(252, 252, 252, 254));
+        FillRoundedRect(graphics, &tbBg, cardRect, cardRadius);
+
+        Pen tbBorder(Color(255, 212, 218, 226), 1.0f * s);
+        DrawRoundedRect(graphics, &tbBorder, cardRect, cardRadius);
+
         FontFamily fontFamily(L"Segoe UI");
         Font tipFont(&fontFamily, DpiHelper::ScaleF(12.5f, monDpi), FontStyleRegular, UnitPixel);
-        SolidBrush activeBrush(Color(255, 200, 230, 255)); 
-        SolidBrush hoverBrush(Color(255, 240, 240, 240));
-        Color iconColor(255, 70, 70, 70);
-        Pen iconPen(iconColor, DpiHelper::ScaleF(2.0f, monDpi));
-        iconPen.SetStartCap(LineCapRound);
-        iconPen.SetEndCap(LineCapRound);
 
-        int sepPad = DpiHelper::Scale(6, monDpi);
+        SolidBrush activeBrush(Color(34, 0, 120, 212));
+        Pen activeBorder(Color(115, 0, 120, 212), 1.0f * s);
+        SolidBrush hoverBrush(Color(255, 236, 240, 246));
+        SolidBrush saveHoverBrush(Color(30, 16, 124, 16));
+        SolidBrush closeHoverBrush(Color(255, 232, 17, 35));
 
-        // Helper to draw btn
+        Color baseIconColor(255, 55, 60, 68);
+        Color activeIconColor(255, 0, 103, 192);
+        Color disabledIconColor(255, 192, 197, 205);
+        Color saveHoverIconColor(255, 16, 124, 16);
+
+        Pen divPen(Color(255, 224, 228, 235), 1.0f * s);
+        int divPad = DpiHelper::Scale(9, monDpi);
+        int divW = DpiHelper::Scale(9, monDpi);
+
         auto DrawBtn = [&](int index, bool active, bool disabled) {
-            RectF rect((REAL)(tbX + index * btnW), (REAL)tbY, (REAL)btnW, (REAL)tbH);
-            
-            // Background
+            RectF rect = GetToolbarButtonRect(index, tbRect, monDpi);
+            bool hovered = (index == m_hoveredButtonIndex && !disabled);
+
+            // Button Pill Background
             if (active) {
-                graphics.FillRectangle(&activeBrush, rect);
-            } else if (index == m_hoveredButtonIndex && !disabled) {
-                 graphics.FillRectangle(&hoverBrush, rect);
+                FillRoundedRect(graphics, &activeBrush, rect, btnRadius);
+                DrawRoundedRect(graphics, &activeBorder, rect, btnRadius);
+            } else if (hovered) {
+                if (index == 12) {
+                    FillRoundedRect(graphics, &closeHoverBrush, rect, btnRadius);
+                } else if (index == 11) {
+                    FillRoundedRect(graphics, &saveHoverBrush, rect, btnRadius);
+                } else {
+                    FillRoundedRect(graphics, &hoverBrush, rect, btnRadius);
+                }
             }
 
-            // Icons (DPI-scaled)
-            float cx = rect.X + rect.Width / 2.0f;
-            float cy = rect.Y + rect.Height / 2.0f;
-            
+            // Determine Icon Color
+            Color fg = baseIconColor;
+            if (disabled) fg = disabledIconColor;
+            else if (active) fg = activeIconColor;
+            else if (hovered && index == 12) fg = Color(255, 255, 255, 255);
+            else if (hovered && index == 11) fg = saveHoverIconColor;
+
+            Pen iconPen(fg, 1.8f * s);
+            iconPen.SetStartCap(LineCapRound);
+            iconPen.SetEndCap(LineCapRound);
+            iconPen.SetLineJoin(LineJoinRound);
+
+            float cx = rect.X + rect.Width * 0.5f;
+            float cy = rect.Y + rect.Height * 0.5f;
+
             if (index == 0) { // Rect
-                graphics.DrawRectangle(&iconPen, cx - 8.0f * s, cy - 6.0f * s, 16.0f * s, 12.0f * s);
+                DrawRoundedRect(graphics, &iconPen, RectF(cx - 8.0f * s, cy - 6.0f * s, 16.0f * s, 12.0f * s), 2.0f * s);
             } else if (index == 1) { // Oval
-                graphics.DrawEllipse(&iconPen, cx - 8.0f * s, cy - 8.0f * s, 16.0f * s, 16.0f * s);
+                graphics.DrawEllipse(&iconPen, cx - 8.0f * s, cy - 7.0f * s, 16.0f * s, 14.0f * s);
             } else if (index == 2) { // Text - "T"
-                Font f2(&fontFamily, DpiHelper::ScaleF(18.0f, monDpi), FontStyleBold, UnitPixel);
-                SolidBrush b2(iconColor);
+                Font f2(&fontFamily, 17.5f * s, FontStyleBold, UnitPixel);
+                SolidBrush b2(fg);
                 StringFormat fmt;
                 fmt.SetAlignment(StringAlignmentCenter);
                 fmt.SetLineAlignment(StringAlignmentCenter);
-                graphics.DrawString(L"T", -1, &f2, PointF(cx, cy + 1.0f * s), &fmt, &b2);
-            } else if (index == 3) { // Pen
-                PointF pts[] = {
-                    PointF(cx - 8.0f * s, cy + 4.0f * s),
-                    PointF(cx - 4.0f * s, cy - 4.0f * s),
-                    PointF(cx,            cy + 4.0f * s),
-                    PointF(cx + 4.0f * s, cy - 4.0f * s),
-                    PointF(cx + 8.0f * s, cy + 4.0f * s)
+                graphics.DrawString(L"T", -1, &f2, PointF(cx, cy + 0.5f * s), &fmt, &b2);
+            } else if (index == 3) { // Pen (Sleek 45-deg pencil)
+                PointF body[] = {
+                    PointF(cx + 3.5f * s, cy - 7.5f * s),
+                    PointF(cx + 7.5f * s, cy - 3.5f * s),
+                    PointF(cx - 2.5f * s, cy + 6.5f * s),
+                    PointF(cx - 7.5f * s, cy + 7.5f * s),
+                    PointF(cx - 6.5f * s, cy + 2.5f * s)
                 };
-                graphics.DrawLines(&iconPen, pts, 5);
-            } else if (index == 4) { // Arrow
-                AdjustableArrowCap c(4.0f * s, 4.0f * s, true);
-                Pen p2(iconColor, DpiHelper::ScaleF(2.0f, monDpi));
-                p2.SetCustomEndCap(&c);
-                graphics.DrawLine(&p2, cx - 8.0f * s, cy + 6.0f * s, cx + 8.0f * s, cy - 6.0f * s);
-            } else if (index == 5) { // Color
+                graphics.DrawPolygon(&iconPen, body, 5);
+                graphics.DrawLine(&iconPen, cx + 1.2f * s, cy - 5.2f * s, cx + 5.2f * s, cy - 1.2f * s);
+            } else if (index == 4) { // Arrow (Crisp vector chevron)
+                graphics.DrawLine(&iconPen, cx - 6.5f * s, cy + 6.5f * s, cx + 6.5f * s, cy - 6.5f * s);
+                PointF head[] = {
+                    PointF(cx + 0.5f * s, cy - 6.5f * s),
+                    PointF(cx + 6.5f * s, cy - 6.5f * s),
+                    PointF(cx + 6.5f * s, cy - 0.5f * s)
+                };
+                graphics.DrawLines(&iconPen, head, 3);
+            } else if (index == 5) { // Color (Circular swatch with ring)
+                float d = 16.0f * s;
+                RectF swatch(cx - d * 0.5f, cy - d * 0.5f, d, d);
                 SolidBrush colorBrush(m_currentColor);
-                graphics.FillRectangle(&colorBrush, cx - 8.0f * s, cy - 8.0f * s, 16.0f * s, 16.0f * s);
-                graphics.DrawRectangle(&iconPen, cx - 8.0f * s, cy - 8.0f * s, 16.0f * s, 16.0f * s);
-            } else if (index == 6) { // Size
-                SolidBrush brush(Color(255, 0, 0, 0));
-                float r = DpiHelper::ScaleF(m_currentWidth + 3.0f, monDpi);
-                graphics.FillEllipse(&brush, cx - r / 2.0f, cy - r / 2.0f, r, r);
+                graphics.FillEllipse(&colorBrush, swatch);
+                Pen innerRing(Color(220, 255, 255, 255), 1.5f * s);
+                RectF inner = swatch;
+                inner.Inflate(-1.2f * s, -1.2f * s);
+                graphics.DrawEllipse(&innerRing, inner);
+                Pen outerRing(Color(255, 140, 146, 156), 1.3f * s);
+                graphics.DrawEllipse(&outerRing, swatch);
+            } else if (index == 6) { // Size (Guide ring + scaled dot)
+                float ringD = 18.0f * s;
+                Pen guidePen(Color(255, 198, 204, 214), 1.2f * s);
+                graphics.DrawEllipse(&guidePen, cx - ringD * 0.5f, cy - ringD * 0.5f, ringD, ringD);
+                float dotD = 7.5f * s;
+                if (m_currentWidth <= 1.5f) dotD = 4.5f * s;
+                else if (m_currentWidth >= 7.5f) dotD = 13.5f * s;
+                else if (m_currentWidth >= 4.5f) dotD = 10.5f * s;
+                SolidBrush dotBrush(fg);
+                graphics.FillEllipse(&dotBrush, cx - dotD * 0.5f, cy - dotD * 0.5f, dotD, dotD);
             } else if (index == 7) { // Style
-                Pen stylePen(Color(255, 0, 0, 0), DpiHelper::ScaleF(2.0f, monDpi));
-                stylePen.SetDashStyle(m_currentStyle);
-                float inset = 10.0f * s;
-                graphics.DrawLine(&stylePen, rect.X + inset, cy, rect.X + rect.Width - inset, cy);
-            } else if (index == 8) { // Undo
-                 Pen p2(disabled ? Color(255, 200, 200, 200) : iconColor, DpiHelper::ScaleF(2.0f, monDpi));
-                 AdjustableArrowCap c(3.0f * s, 3.0f * s, true);
-                 p2.SetCustomEndCap(&c);
-                 graphics.DrawArc(&p2, cx - 8.0f * s, cy - 8.0f * s, 16.0f * s, 16.0f * s, 0.0f, -200.0f); 
-            } else if (index == 9) { // Redo
-                 Pen p2(disabled ? Color(255, 200, 200, 200) : iconColor, DpiHelper::ScaleF(2.0f, monDpi));
-                 AdjustableArrowCap c(3.0f * s, 3.0f * s, true);
-                 p2.SetCustomEndCap(&c);
-                 graphics.DrawArc(&p2, cx - 8.0f * s, cy - 8.0f * s, 16.0f * s, 16.0f * s, 180.0f, 200.0f); 
+                Pen stylePen(fg, 2.2f * s);
+                stylePen.SetStartCap(LineCapRound);
+                stylePen.SetEndCap(LineCapRound);
+                if (m_currentStyle == DashStyleDash) {
+                    REAL pat[] = { 3.0f, 2.2f };
+                    stylePen.SetDashPattern(pat, 2);
+                } else if (m_currentStyle == DashStyleDot) {
+                    REAL pat[] = { 0.8f, 2.2f };
+                    stylePen.SetDashPattern(pat, 2);
+                } else {
+                    stylePen.SetDashStyle(DashStyleSolid);
+                }
+                graphics.DrawLine(&stylePen, cx - 9.0f * s, cy, cx + 9.0f * s, cy);
+            } else if (index == 8) { // Undo (Curved return arrow left)
+                graphics.DrawArc(&iconPen, cx - 2.0f * s, cy - 3.0f * s, 9.5f * s, 9.5f * s, -90.0f, 180.0f);
+                graphics.DrawLine(&iconPen, cx + 2.8f * s, cy + 6.5f * s, cx - 4.0f * s, cy + 6.5f * s);
+                graphics.DrawLine(&iconPen, cx + 2.8f * s, cy - 3.0f * s, cx - 6.0f * s, cy - 3.0f * s);
+                PointF head[] = {
+                    PointF(cx - 2.0f * s, cy - 7.0f * s),
+                    PointF(cx - 6.0f * s, cy - 3.0f * s),
+                    PointF(cx - 2.0f * s, cy + 1.0f * s)
+                };
+                graphics.DrawLines(&iconPen, head, 3);
+            } else if (index == 9) { // Redo (Curved return arrow right)
+                graphics.DrawArc(&iconPen, cx - 7.5f * s, cy - 3.0f * s, 9.5f * s, 9.5f * s, 90.0f, 180.0f);
+                graphics.DrawLine(&iconPen, cx - 2.8f * s, cy + 6.5f * s, cx + 4.0f * s, cy + 6.5f * s);
+                graphics.DrawLine(&iconPen, cx - 2.8f * s, cy - 3.0f * s, cx + 6.0f * s, cy - 3.0f * s);
+                PointF head[] = {
+                    PointF(cx + 2.0f * s, cy - 7.0f * s),
+                    PointF(cx + 6.0f * s, cy - 3.0f * s),
+                    PointF(cx + 2.0f * s, cy + 1.0f * s)
+                };
+                graphics.DrawLines(&iconPen, head, 3);
             } else if (index == 10) { // Copy
-                graphics.DrawRectangle(&iconPen, cx - 5.0f * s, cy - 5.0f * s, 8.0f * s, 10.0f * s);
-                SolidBrush white(Color(255, 255, 255, 255));
-                graphics.FillRectangle(&white, cx - 2.0f * s, cy - 2.0f * s, 8.0f * s, 10.0f * s);
-                graphics.DrawRectangle(&iconPen, cx - 2.0f * s, cy - 2.0f * s, 8.0f * s, 10.0f * s);
+                DrawRoundedRect(graphics, &iconPen, RectF(cx - 6.0f * s, cy - 6.5f * s, 9.0f * s, 11.0f * s), 1.8f * s);
+                SolidBrush maskBrush(hovered ? Color(255, 236, 240, 246) : Color(252, 252, 252, 254));
+                RectF front(cx - 2.5f * s, cy - 3.0f * s, 9.0f * s, 11.0f * s);
+                FillRoundedRect(graphics, &maskBrush, front, 1.8f * s);
+                DrawRoundedRect(graphics, &iconPen, front, 1.8f * s);
             } else if (index == 11) { // Save
-                graphics.DrawLine(&iconPen, cx, cy - 6.0f * s, cx, cy + 4.0f * s);
-                graphics.DrawLine(&iconPen, cx - 3.0f * s, cy, cx, cy + 4.0f * s);
-                graphics.DrawLine(&iconPen, cx + 3.0f * s, cy, cx, cy + 4.0f * s);
-                graphics.DrawLine(&iconPen, cx - 6.0f * s, cy + 6.0f * s, cx + 6.0f * s, cy + 6.0f * s);
-                graphics.DrawLine(&iconPen, cx - 6.0f * s, cy + 6.0f * s, cx - 6.0f * s, cy + 2.0f * s);
-                graphics.DrawLine(&iconPen, cx + 6.0f * s, cy + 6.0f * s, cx + 6.0f * s, cy + 2.0f * s);
+                graphics.DrawLine(&iconPen, cx, cy - 6.5f * s, cx, cy + 3.0f * s);
+                PointF arrow[] = {
+                    PointF(cx - 3.5f * s, cy - 0.5f * s),
+                    PointF(cx, cy + 3.2f * s),
+                    PointF(cx + 3.5f * s, cy - 0.5f * s)
+                };
+                graphics.DrawLines(&iconPen, arrow, 3);
+                PointF tray[] = {
+                    PointF(cx - 6.5f * s, cy + 2.5f * s),
+                    PointF(cx - 6.5f * s, cy + 6.5f * s),
+                    PointF(cx + 6.5f * s, cy + 6.5f * s),
+                    PointF(cx + 6.5f * s, cy + 2.5f * s)
+                };
+                graphics.DrawLines(&iconPen, tray, 4);
             } else if (index == 12) { // Close
-                graphics.DrawLine(&iconPen, cx - 6.0f * s, cy - 6.0f * s, cx + 6.0f * s, cy + 6.0f * s);
-                graphics.DrawLine(&iconPen, cx + 6.0f * s, cy - 6.0f * s, cx - 6.0f * s, cy + 6.0f * s);
+                graphics.DrawLine(&iconPen, cx - 5.5f * s, cy - 5.5f * s, cx + 5.5f * s, cy + 5.5f * s);
+                graphics.DrawLine(&iconPen, cx + 5.5f * s, cy - 5.5f * s, cx - 5.5f * s, cy + 5.5f * s);
             }
 
-            if (index < btnCount - 1) { // separator
-                graphics.DrawLine(&tbBorder, tbX + (index + 1) * btnW, tbY + sepPad, tbX + (index + 1) * btnW, tbY + tbH - sepPad);
+            // Group Dividers only after index 4, 7, 9
+            if (index == 4 || index == 7 || index == 9) {
+                float divX = rect.X + rect.Width + divW * 0.5f;
+                graphics.DrawLine(&divPen, divX, (REAL)(tbY + divPad), divX, (REAL)(tbY + tbH - divPad));
             }
         };
 
@@ -910,21 +1058,22 @@ void OverlayWindow::OnPaint(HDC hdc) {
         DrawBtn(10, false, false);
         DrawBtn(11, false, false);
         DrawBtn(12, false, false);
-        
-        // Draw Tooltip
+
+        // Draw Rounded Tooltip
         if (m_hoveredButtonIndex >= 0 && m_hoveredButtonIndex < btnCount) {
             const WCHAR* tips[] = { L"Rectangle", L"Oval", L"Text", L"Pen", L"Arrow", L"Color", L"Size", L"Style", L"Undo", L"Redo", L"Copy", L"Save", L"Close" };
             const WCHAR* text = tips[m_hoveredButtonIndex];
-            
+
             RectF bound;
             graphics.MeasureString(text, -1, &tipFont, PointF(0, 0), &bound);
-            
-            float padX = DpiHelper::ScaleF(8.0f, monDpi);
-            float padY = DpiHelper::ScaleF(4.0f, monDpi);
-            float gapTip = DpiHelper::ScaleF(6.0f, monDpi);
-            float tipW = bound.Width + padX * 2;
-            float tipH = bound.Height + padY * 2;
-            float tipX = (tbX + m_hoveredButtonIndex * btnW) + (btnW - tipW) / 2.0f;
+
+            RectF btnRect = GetToolbarButtonRect(m_hoveredButtonIndex, tbRect, monDpi);
+            float padTipX = DpiHelper::ScaleF(9.0f, monDpi);
+            float padTipY = DpiHelper::ScaleF(4.0f, monDpi);
+            float gapTip = DpiHelper::ScaleF(7.0f, monDpi);
+            float tipW = bound.Width + padTipX * 2.0f;
+            float tipH = bound.Height + padTipY * 2.0f;
+            float tipX = btnRect.X + (btnRect.Width - tipW) * 0.5f;
             float tipY = tbY - tipH - gapTip;
 
             RECT rcTbScreen = { tbX + m_virtualScreenX, tbY + m_virtualScreenY, tbX + tbW + m_virtualScreenX, tbY + tbH + m_virtualScreenY };
@@ -940,12 +1089,15 @@ void OverlayWindow::OnPaint(HDC hdc) {
                 if (tipX + tipW > workRight) tipX = workRight - tipW;
                 if (tipX < workLeft) tipX = workLeft;
             }
-            
-            SolidBrush tipBg(Color(235, 45, 45, 50));
-            graphics.FillRectangle(&tipBg, tipX, tipY, tipW, tipH);
-            
+
+            RectF tipRect(tipX, tipY, tipW, tipH);
+            SolidBrush tipBg(Color(238, 28, 30, 36));
+            FillRoundedRect(graphics, &tipBg, tipRect, DpiHelper::ScaleF(6.0f, monDpi));
+            Pen tipBorder(Color(65, 255, 255, 255), 1.0f * s);
+            DrawRoundedRect(graphics, &tipBorder, tipRect, DpiHelper::ScaleF(6.0f, monDpi));
+
             SolidBrush tipText(Color(255, 255, 255, 255));
-            graphics.DrawString(text, -1, &tipFont, PointF(tipX + padX, tipY + padY), &tipText);
+            graphics.DrawString(text, -1, &tipFont, PointF(tipX + padTipX, tipY + padTipY), &tipText);
         }
     }
 
@@ -1038,9 +1190,9 @@ void OverlayWindow::OnMouseDown(int x, int y) {
 
         // Check Toolbar Clicks
         if (x >= tbX && x < tbX + tbW && y >= tbY && y < tbY + tbH) {
-            int btnIndex = (tbW > 0) ? ((x - tbX) * btnCount) / tbW : 0;
-            if (btnIndex >= btnCount) btnIndex = btnCount - 1;
-            if (btnIndex < 0) btnIndex = 0;
+            UINT monDpi = GetSelectionMonitorDpi();
+            int btnIndex = HitTestToolbarButton(x, y, tbRect, monDpi);
+            if (btnIndex < 0) return;
             
             if (btnIndex == 0) { // RECT
                 m_currentTool = (m_currentTool == TOOL_RECT) ? TOOL_NONE : TOOL_RECT;
@@ -1382,7 +1534,6 @@ void OverlayWindow::OnMouseMove(int x, int y) {
         }
 
         // Check Toolbar Hover
-        int btnCount = 13;
         RECT tbRect = GetSmartToolbarRect();
         int tbX = tbRect.left;
         int tbY = tbRect.top;
@@ -1393,8 +1544,7 @@ void OverlayWindow::OnMouseMove(int x, int y) {
         m_hoveredButtonIndex = -1;
 
         if (x >= tbX && x < tbX + tbW && y >= tbY && y < tbY + tbH) {
-             m_hoveredButtonIndex = (tbW > 0) ? ((x - tbX) * btnCount) / tbW : -1;
-             if (m_hoveredButtonIndex >= btnCount) m_hoveredButtonIndex = btnCount - 1;
+            m_hoveredButtonIndex = HitTestToolbarButton(x, y, tbRect, GetSelectionMonitorDpi());
         }
 
         if (oldHover != m_hoveredButtonIndex) {
@@ -1670,14 +1820,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW+1); 
     RegisterClass(&wc);
 
-    // Initial Toolbar Window: logical 336x56 DIP, scaled and centered on cursor monitor
+    // Initial Toolbar Window: logical 364x52 DIP (7 square 52x52 cells), scaled and centered on cursor monitor
     POINT ptCursor = { 0, 0 };
     GetCursorPos(&ptCursor);
     HMONITOR hMon = MonitorFromPoint(ptCursor, MONITOR_DEFAULTTONEAREST);
     UINT monDpi = DpiHelper::GetMonitorDpi(hMon);
 
-    int tbW = DpiHelper::Scale(336, monDpi);
-    int tbH = DpiHelper::Scale(56, monDpi);
+    int tbW = DpiHelper::Scale(364, monDpi);
+    int tbH = DpiHelper::Scale(52, monDpi);
     int tbX = 0;
     int tbY = 0;
 
@@ -1946,16 +2096,16 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
             HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, hbmMem);
             
             // Background
-            HBRUSH bgBrush = CreateSolidBrush(RGB(255, 255, 255));
+            HBRUSH bgBrush = CreateSolidBrush(RGB(252, 252, 254));
             FillRect(hdcMem, &rc, bgBrush);
             DeleteObject(bgBrush);
             
             // Draw Border
-            HBRUSH borderBrush = CreateSolidBrush(RGB(200, 200, 200));
+            HBRUSH borderBrush = CreateSolidBrush(RGB(212, 218, 226));
             FrameRect(hdcMem, &rc, borderBrush);
             DeleteObject(borderBrush);
             
-            // Draw 7 Buttons [Capture][Full][DelayR][DelayF][RecFull][RecRegion][Close]
+            // Draw 7 Buttons [Capture][Full] | [DelayR][DelayF] | [RecFull][RecRegion] | [Close]
             int btnCount = 7;
             int btnH = rc.bottom;
 
@@ -1964,10 +2114,11 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
             g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
             g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
 
-            int iconSize = DpiHelper::Scale(30, dpi);
-            int sepPad = DpiHelper::Scale(10, dpi);
-            int hoverInset = DpiHelper::Scale(2, dpi);
+            int pad = DpiHelper::Scale(2, dpi);
+            int sepPad = DpiHelper::Scale(8, dpi);
+            float cornerRadius = DpiHelper::ScaleF(6.0f, dpi);
             float sepWidth = DpiHelper::ScaleF(1.0f, dpi);
+            float hoverBorderW = DpiHelper::ScaleF(1.8f, dpi);
             
             auto DrawIcon = [&](int index) {
                 int x = (index * rc.right) / btnCount;
@@ -1975,27 +2126,43 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
                 int btnW = nextX - x;
                 int cx = x + btnW / 2;
                 int cy = btnH / 2;
-                
-                // Separator
-                if (index > 0) {
-                     Pen sepPen(Color(60, 180, 180, 180), sepWidth);
-                     g.DrawLine(&sepPen, x, sepPad, x, btnH - sepPad);
-                }
-                
-                // HOVER EFFECT
-                if (index == s_hoveredBtn) {
-                    Rect btnRect(x + hoverInset, hoverInset, btnW - hoverInset * 2, btnH - hoverInset * 2);
-                    SolidBrush hoverBrush(Color(232, 232, 236)); 
-                    g.FillRectangle(&hoverBrush, btnRect);
-                }
-                
-                // DRAW PNG ICON
+
+                int iconSize = (std::min)(btnW - pad * 2, btnH - pad * 2);
+                if (iconSize < 1) iconSize = 1;
+                RectF destRect((REAL)(cx - iconSize / 2), (REAL)(cy - iconSize / 2),
+                               (REAL)iconSize, (REAL)iconSize);
+
+                // DRAW PNG ICON (trimmed ~6% outer margin, clipped to rounded rect)
                 if (index < (int)g_toolbarIcons.size() && g_toolbarIcons[index] != nullptr) {
                     Gdiplus::Image* pImg = g_toolbarIcons[index];
-                    int iconX = cx - iconSize / 2;
-                    int iconY = cy - iconSize / 2;
-                    
-                    g.DrawImage(pImg, iconX, iconY, iconSize, iconSize);
+                    REAL imgW = (REAL)pImg->GetWidth();
+                    REAL imgH = (REAL)pImg->GetHeight();
+                    if (imgW > 0.0f && imgH > 0.0f) {
+                        GraphicsPath clipPath;
+                        AddRoundedRectPath(clipPath, destRect, cornerRadius);
+                        g.SetClip(&clipPath, CombineModeReplace);
+
+                        REAL trimX = imgW * 0.06f;
+                        REAL trimY = imgH * 0.06f;
+                        REAL trimW = imgW * 0.88f;
+                        REAL trimH = imgH * 0.88f;
+                        g.DrawImage(pImg, destRect, trimX, trimY, trimW, trimH, UnitPixel);
+                        g.ResetClip();
+                    }
+                }
+
+                // Group Separators after index 1 (Screenshot), 3 (Delay), 5 (Record)
+                if (index == 2 || index == 4 || index == 6) {
+                     Pen sepPen(Color(255, 224, 228, 235), sepWidth);
+                     g.DrawLine(&sepPen, x, sepPad, x, btnH - sepPad);
+                }
+
+                // HOVER EFFECT over full-bleed icon (translucent tint + crisp border)
+                if (index == s_hoveredBtn) {
+                    SolidBrush hoverTint(index == 6 ? Color(48, 232, 17, 35) : Color(36, 0, 120, 212));
+                    FillRoundedRect(g, &hoverTint, destRect, cornerRadius);
+                    Pen hoverBorder(index == 6 ? Color(220, 232, 17, 35) : Color(200, 0, 120, 212), hoverBorderW);
+                    DrawRoundedRect(g, &hoverBorder, destRect, cornerRadius);
                 }
             };
             
