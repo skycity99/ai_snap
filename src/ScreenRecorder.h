@@ -95,6 +95,7 @@ private:
     
     // MF
     IMFSinkWriter* m_sinkWriter;
+    IMFByteStream* m_outputStream;
     IMFDXGIDeviceManager* m_deviceManager;
     UINT m_resetToken;
     DWORD m_videoStreamIndex;

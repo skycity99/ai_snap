@@ -64,6 +64,7 @@ template <class T> void SafeRelease(T** ppT) {
 ScreenRecorder::ScreenRecorder() 
     : m_isRecording(false), m_isPaused(false), m_stopRequested(false),
       m_d3dDevice(NULL), m_d3dContext(NULL), m_duplication(NULL), m_sinkWriter(NULL),
+      m_outputStream(NULL),
       m_videoStreamIndex(0), m_audioStreamIndex(0), 
       m_startTime(0), m_pauseStartTime(0), m_totalPausedDuration(0),
       m_audioEnumerator(NULL), m_audioDevice(NULL), m_audioClient(NULL),
@@ -200,20 +201,25 @@ long long ScreenRecorder::GetDurationMs() const {
 }
 
 long long ScreenRecorder::GetFileSize() const {
-    HANDLE hFile = CreateFile(m_config.outputPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER size;
-        if (GetFileSizeEx(hFile, &size)) {
-            CloseHandle(hFile);
-            return size.QuadPart;
+    if (m_outputStream) {
+        QWORD length = 0;
+        if (SUCCEEDED(m_outputStream->GetLength(&length))) {
+            return static_cast<long long>(length);
         }
-        CloseHandle(hFile);
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (GetFileAttributesEx(m_config.outputPath.c_str(), GetFileExInfoStandard, &fad)) {
+        LARGE_INTEGER size;
+        size.HighPart = fad.nFileSizeHigh;
+        size.LowPart = fad.nFileSizeLow;
+        return size.QuadPart;
     }
     return 0;
 }
 
 void ScreenRecorder::Cleanup() {
     SafeRelease(&m_sinkWriter);
+    SafeRelease(&m_outputStream);
     SafeRelease(&m_duplication);
     SafeRelease(&m_stagingTex);
     SafeRelease(&m_cachedFrame);
@@ -389,7 +395,14 @@ bool ScreenRecorder::InitSinkWriter() {
     // Disable throttling if we want max perf?
     // pAttributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
 
-    hr = MFCreateSinkWriterFromURL(m_config.outputPath.c_str(), NULL, pAttributes, &pSinkWriter);
+    SafeRelease(&m_outputStream);
+    hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, m_config.outputPath.c_str(), &m_outputStream);
+    if (SUCCEEDED(hr)) {
+        hr = MFCreateSinkWriterFromURL(m_config.outputPath.c_str(), m_outputStream, pAttributes, &pSinkWriter);
+    } else {
+        LogHr("MFCreateFile Failed, falling back to URL", hr);
+        hr = MFCreateSinkWriterFromURL(m_config.outputPath.c_str(), NULL, pAttributes, &pSinkWriter);
+    }
     SafeRelease(&pAttributes);
     if (FAILED(hr)) {
         LogHr("MFCreateSinkWriterFromURL Failed", hr); 

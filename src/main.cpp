@@ -2040,17 +2040,17 @@ void LoadToolbarIcons(HINSTANCE hInstance) {
     // 1: Full (Frame) [Was Tree]
     // 2: Delay Region (Sel Clock) [Was Clock]
     // 3: Delay Full (Clock) [Was Sel Clock]
-    // 4: Rec Full (Camera)
-    // 5: Rec Region (Sel Camera)
+    // 4: Rec Region (Sel Camera)
+    // 5: Rec Full (Camera)
     // 6: Close (Pencils)
     
-    // Swapped Frame/Tree and Clock/SelClock as per user request
+    // Swapped Frame/Tree, Clock/SelClock, and Camera/SelCamera as per user request
     g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_TREE, RT_RCDATA));      // 0
     g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_FRAME, RT_RCDATA));     // 1
     g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_SEL_CLOCK, RT_RCDATA)); // 2
     g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_CLOCK, RT_RCDATA));     // 3
-    g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_CAMERA, RT_RCDATA));    // 4
-    g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_SEL_CAMERA, RT_RCDATA));// 5
+    g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_SEL_CAMERA, RT_RCDATA));// 4
+    g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_CAMERA, RT_RCDATA));    // 5
     g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_PENCILS, RT_RCDATA));   // 6
 }
 
@@ -2069,8 +2069,8 @@ void UpdateMainToolbarTooltips(HWND hwnd, bool isCreate) {
         L"螢幕截圖",      // 1: Full
         L"倒數截圖（區）", // 2: Delay Region
         L"倒數截圖（全）", // 3: Delay Full
-        L"螢幕錄影",      // 4: Rec Full
-        L"區域錄影",      // 5: Rec Region
+        L"區域錄影",      // 4: Rec Region
+        L"螢幕錄影",      // 5: Rec Full
         L"關閉"           // 6: Close
     };
 
@@ -2213,7 +2213,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
             FrameRect(hdcMem, &rc, borderBrush);
             DeleteObject(borderBrush);
             
-            // Draw 7 Buttons [Capture][Full] | [DelayR][DelayF] | [RecFull][RecRegion] | [Close]
+            // Draw 7 Buttons [Capture][Full] | [DelayR][DelayF] | [RecRegion][RecFull] | [Close]
             int btnCount = 7;
             int btnH = rc.bottom;
 
@@ -2334,13 +2334,13 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
                                 [hwnd]() { ShowWindow(hwnd, SW_SHOW); SetForegroundWindow(hwnd); });
                         }
                     }
-                } else if (index == 4) { // Record Fullscreen
+                } else if (index == 4) { // Record Region
+                     ShowWindow(hwnd, SW_HIDE);
+                     if (g_pOverlay) g_pOverlay->StartRecordingSelection();
+                } else if (index == 5) { // Record Fullscreen
                     // Init selection logic
                     ShowWindow(hwnd, SW_HIDE);
                     if (g_pOverlay) g_pOverlay->StartRecordingFullscreenSelection();
-                } else if (index == 5) { // Record Region
-                     ShowWindow(hwnd, SW_HIDE);
-                     if (g_pOverlay) g_pOverlay->StartRecordingSelection();
                 } else if (index == 6) { // Close
                      ShowWindow(hwnd, SW_HIDE);
                 }

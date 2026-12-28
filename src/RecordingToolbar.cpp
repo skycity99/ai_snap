@@ -153,9 +153,15 @@ std::wstring RecordingToolbar::FormatDuration(long long ms) {
 }
 
 std::wstring RecordingToolbar::FormatSize(long long bytes) {
-    double mb = (double)bytes / (1024.0 * 1024.0);
+    if (bytes < 0) bytes = 0;
     std::wstringstream ss;
-    ss << std::fixed << std::setprecision(1) << mb << L" MB";
+    if (bytes < 1024LL * 1024LL) {
+        long long kb = bytes / 1024LL;
+        ss << kb << L" KB";
+    } else {
+        double mb = (double)bytes / (1024.0 * 1024.0);
+        ss << std::fixed << std::setprecision(1) << mb << L" MB";
+    }
     return ss.str();
 }
 

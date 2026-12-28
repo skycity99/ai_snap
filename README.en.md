@@ -16,8 +16,8 @@ From left to right:
 2. **Fullscreen Capture** (`Alt + 2`)
 3. **Delayed Region Capture**
 4. **Delayed Fullscreen Capture**
-5. **Fullscreen Recording**
-6. **Region Recording**
+5. **Region Recording**
+6. **Fullscreen Recording**
 7. **Close**
 
 ### Capture Annotation & Floating Toolbar
