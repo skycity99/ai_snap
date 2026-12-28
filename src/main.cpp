@@ -40,6 +40,11 @@ ScreenRecorder g_recorder;
 RecordingToolbar* g_pRecToolbar = nullptr;
 CountdownOverlay* g_pCountdown = nullptr;
 std::vector<Gdiplus::Image*> g_toolbarIcons;
+Gdiplus::Image* g_miniDockIcon = nullptr;
+bool g_smallToolbarMode = true;
+bool g_autoDockTop = true;
+bool g_isTopDocked = false;
+bool g_isCollapsedToIcon = false;
 
 // --- GDI+ Rounded Rectangle Helpers ---
 
@@ -187,6 +192,9 @@ OverlayWindow* g_pOverlay = nullptr;
 #define ID_CTX_PIN_HIDE 1005
 #define ID_CTX_PIN_UNCLICK 1006
 #define ID_CTX_PIN_CLOSE_ALL 1007
+#define ID_CTX_SMALL_ICONS 1008
+#define ID_CTX_AUTO_DOCK_TOP 1009
+#define IDT_TOOLBAR_COLLAPSE 3001
 
 NOTIFYICONDATA nid = {};
 
@@ -1955,14 +1963,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW+1); 
     RegisterClass(&wc);
 
-    // Initial Toolbar Window: logical 364x52 DIP (7 square 52x52 cells), scaled and centered on cursor monitor
+    // Initial Toolbar Window: 50% small mode by default (or 100% mode) + dual drag grips
     POINT ptCursor = { 0, 0 };
     GetCursorPos(&ptCursor);
     HMONITOR hMon = MonitorFromPoint(ptCursor, MONITOR_DEFAULTTONEAREST);
     UINT monDpi = DpiHelper::GetMonitorDpi(hMon);
 
-    int tbW = DpiHelper::Scale(364, monDpi);
-    int tbH = DpiHelper::Scale(52, monDpi);
+    int cellSz = DpiHelper::Scale(g_smallToolbarMode ? 26 : 52, monDpi);
+    int gripW = DpiHelper::Scale(g_smallToolbarMode ? 9 : 12, monDpi);
+    int tbW = gripW * 2 + cellSz * 7;
+    int tbH = cellSz;
     int tbX = 0;
     int tbY = 0;
 
@@ -1978,10 +1988,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int nCmdShow
     }
 
     HWND hwnd = CreateWindowEx(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLASS_NAME, L"Gravity Toolbar", WS_POPUP | WS_VISIBLE,
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, CLASS_NAME, L"Gravity Toolbar", WS_POPUP | WS_VISIBLE,
         tbX, tbY, tbW, tbH,
         NULL, NULL, hInstance, NULL
     );
+    if (hwnd) {
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    }
 
 
     if (hwnd == NULL) return 1;
@@ -2083,6 +2096,48 @@ void LoadToolbarIcons(HINSTANCE hInstance) {
     g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_SEL_CAMERA, RT_RCDATA));// 4
     g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_CAMERA, RT_RCDATA));    // 5
     g_toolbarIcons.push_back(LoadImageFromResource(hInstance, IDR_PNG_PENCILS, RT_RCDATA));   // 6
+    if (g_miniDockIcon) delete g_miniDockIcon;
+    g_miniDockIcon = LoadImageFromResource(hInstance, IDR_PNG_SYS_CAMERA, RT_RCDATA);
+}
+
+struct MainToolbarLayout {
+    int gripW;
+    int cellSize;
+    int btnLeft;
+    int btnRight;
+    int totalW;
+    int totalH;
+    int miniW;
+    int miniH;
+};
+
+MainToolbarLayout GetMainToolbarLayout(UINT dpi) {
+    MainToolbarLayout l = {};
+    l.cellSize = DpiHelper::Scale(g_smallToolbarMode ? 26 : 52, dpi);
+    l.gripW = DpiHelper::Scale(g_smallToolbarMode ? 9 : 12, dpi);
+    l.btnLeft = l.gripW;
+    l.btnRight = l.gripW + l.cellSize * 7;
+    l.totalW = l.gripW * 2 + l.cellSize * 7;
+    l.totalH = l.cellSize;
+    l.miniW = DpiHelper::Scale(g_smallToolbarMode ? 30 : 36, dpi);
+    l.miniH = DpiHelper::Scale(g_smallToolbarMode ? 26 : 32, dpi);
+    return l;
+}
+
+// Returns: -1 none, -2 left grip, -3 right grip, 0..6 button index
+int HitTestMainToolbar(int x, int y, int clientW, int clientH, UINT dpi) {
+    if (x < 0 || x >= clientW || y < 0 || y >= clientH) return -1;
+    if (g_isCollapsedToIcon) return -1;
+    MainToolbarLayout l = GetMainToolbarLayout(dpi);
+    int gripW = (std::min)(l.gripW, clientW / 4);
+    int btnSpan = clientW - gripW * 2;
+    if (x < gripW) return -2;
+    if (x >= gripW + btnSpan) return -3;
+    if (btnSpan <= 0) return -1;
+    int idx = ((x - gripW) * 7) / btnSpan;
+    if (idx < 0) idx = 0;
+    if (idx > 6) idx = 6;
+    return idx;
 }
 
 void UpdateMainToolbarTooltips(HWND hwnd, bool isCreate) {
@@ -2095,6 +2150,30 @@ void UpdateMainToolbarTooltips(HWND hwnd, bool isCreate) {
     int h = rc.bottom;
     if (totalW <= 0 || h <= 0) return;
 
+    HINSTANCE hInst = (HINSTANCE)GetWindowLongPtr(hwnd, GWLP_HINSTANCE);
+    if (!isCreate) {
+        for (int i = 0; i < 9; ++i) {
+            TOOLINFO ti = { 0 };
+            ti.cbSize = sizeof(TOOLINFO);
+            ti.hwnd = hwnd;
+            ti.uId = i;
+            SendMessage(hTooltip, TTM_DELTOOL, 0, (LPARAM)&ti);
+        }
+    }
+
+    if (g_isCollapsedToIcon) {
+        TOOLINFO ti = { 0 };
+        ti.cbSize = sizeof(TOOLINFO);
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = hwnd;
+        ti.hinst = hInst;
+        ti.uId = 0;
+        ti.lpszText = (LPWSTR)L"展開工具列";
+        ti.rect = { 0, 0, totalW, h };
+        SendMessage(hTooltip, TTM_ADDTOOL, 0, (LPARAM)&ti);
+        return;
+    }
+
     const wchar_t* toolTexts[] = {
         L"區域截圖",      // 0: Region
         L"螢幕截圖",      // 1: Full
@@ -2102,11 +2181,16 @@ void UpdateMainToolbarTooltips(HWND hwnd, bool isCreate) {
         L"倒數截圖（全）", // 3: Delay Full
         L"區域錄影",      // 4: Rec Region
         L"螢幕錄影",      // 5: Rec Full
-        L"關閉"           // 6: Close
+        L"關閉",          // 6: Close
+        L"移動工具列",    // 7: Left Grip
+        L"移動工具列"     // 8: Right Grip
     };
 
+    UINT dpi = DpiHelper::GetWindowDpi(hwnd);
+    MainToolbarLayout l = GetMainToolbarLayout(dpi);
+    int gripW = (std::min)(l.gripW, totalW / 4);
+    int btnSpan = totalW - gripW * 2;
     const int btnCount = 7;
-    HINSTANCE hInst = (HINSTANCE)GetWindowLongPtr(hwnd, GWLP_HINSTANCE);
 
     for (int i = 0; i < btnCount; i++) {
         TOOLINFO ti = { 0 };
@@ -2116,22 +2200,75 @@ void UpdateMainToolbarTooltips(HWND hwnd, bool isCreate) {
         ti.hinst = hInst;
         ti.uId = i;
         ti.lpszText = (LPWSTR)toolTexts[i];
-        ti.rect.left = (i * totalW) / btnCount;
+        ti.rect.left = gripW + (i * btnSpan) / btnCount;
         ti.rect.top = 0;
-        ti.rect.right = ((i + 1) * totalW) / btnCount;
+        ti.rect.right = gripW + ((i + 1) * btnSpan) / btnCount;
         ti.rect.bottom = h;
-
-        if (isCreate) {
-            SendMessage(hTooltip, TTM_ADDTOOL, 0, (LPARAM)&ti);
-        } else {
-            SendMessage(hTooltip, TTM_NEWTOOLRECT, 0, (LPARAM)&ti);
-        }
+        SendMessage(hTooltip, TTM_ADDTOOL, 0, (LPARAM)&ti);
     }
+
+    TOOLINFO tiLeft = { 0 };
+    tiLeft.cbSize = sizeof(TOOLINFO);
+    tiLeft.uFlags = TTF_SUBCLASS;
+    tiLeft.hwnd = hwnd;
+    tiLeft.hinst = hInst;
+    tiLeft.uId = 7;
+    tiLeft.lpszText = (LPWSTR)toolTexts[7];
+    tiLeft.rect = { 0, 0, gripW, h };
+    SendMessage(hTooltip, TTM_ADDTOOL, 0, (LPARAM)&tiLeft);
+
+    TOOLINFO tiRight = { 0 };
+    tiRight.cbSize = sizeof(TOOLINFO);
+    tiRight.uFlags = TTF_SUBCLASS;
+    tiRight.hwnd = hwnd;
+    tiRight.hinst = hInst;
+    tiRight.uId = 8;
+    tiRight.lpszText = (LPWSTR)toolTexts[8];
+    tiRight.rect = { gripW + btnSpan, 0, totalW, h };
+    SendMessage(hTooltip, TTM_ADDTOOL, 0, (LPARAM)&tiRight);
+}
+
+void ApplyMainToolbarSize(HWND hwnd, bool keepCenter, bool snapToWorkTop) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    RECT rcWin = { 0 };
+    GetWindowRect(hwnd, &rcWin);
+    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    UINT dpi = DpiHelper::GetMonitorDpi(hMon);
+    MainToolbarLayout l = GetMainToolbarLayout(dpi);
+
+    int newW = g_isCollapsedToIcon ? l.miniW : l.totalW;
+    int newH = g_isCollapsedToIcon ? l.miniH : l.totalH;
+
+    MONITORINFO mi = { sizeof(mi) };
+    RECT rcWork = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (GetMonitorInfo(hMon, &mi)) rcWork = mi.rcWork;
+
+    int newX = rcWin.left;
+    int newY = rcWin.top;
+    if (keepCenter) {
+        int cx = (rcWin.left + rcWin.right) / 2;
+        int cy = (rcWin.top + rcWin.bottom) / 2;
+        newX = cx - newW / 2;
+        newY = cy - newH / 2;
+    }
+    if (snapToWorkTop) {
+        newY = rcWork.top;
+    }
+
+    if (newX + newW > rcWork.right) newX = rcWork.right - newW;
+    if (newY + newH > rcWork.bottom) newY = rcWork.bottom - newH;
+    if (newX < rcWork.left) newX = rcWork.left;
+    if (newY < rcWork.top) newY = rcWork.top;
+
+    SetWindowPos(hwnd, HWND_TOPMOST, newX, newY, newW, newH, SWP_NOACTIVATE);
+    SetLayeredWindowAttributes(hwnd, 0, g_isCollapsedToIcon ? (BYTE)153 : (BYTE)255, LWA_ALPHA);
+    UpdateMainToolbarTooltips(hwnd, false);
+    InvalidateRect(hwnd, NULL, FALSE);
 }
 
 LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
 {
-    static int s_hoveredBtn = -1;
+    static int s_hoveredBtn = -1; // -1 none, -2 left grip, -3 right grip, 0..6 btn
     static bool s_tracking = false;
 
     switch (uMsg)
@@ -2153,21 +2290,35 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
         UpdateMainToolbarTooltips(hwnd, false);
         return 0;
 
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && !g_isCollapsedToIcon && (s_hoveredBtn == -2 || s_hoveredBtn == -3)) {
+            SetCursor(LoadCursor(NULL, IDC_SIZEALL));
+            return TRUE;
+        }
+        break;
+
     case WM_MOUSEMOVE:
         {
+            KillTimer(hwnd, IDT_TOOLBAR_COLLAPSE);
             if (!s_tracking) {
                 TRACKMOUSEEVENT tme = { sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0 };
                 TrackMouseEvent(&tme);
                 s_tracking = true;
             }
-            
+
+            if (g_isCollapsedToIcon) {
+                g_isCollapsedToIcon = false;
+                ApplyMainToolbarSize(hwnd, true, g_isTopDocked);
+            }
+
             RECT rc;
             GetClientRect(hwnd, &rc);
-            int x = GET_X_LPARAM(lp);
-            int btnCount = 7; // Must match Paint
-            int idx = (rc.right > 0 && x >= 0 && x < rc.right) ? (x * btnCount) / rc.right : -1;
-            if (idx >= btnCount) idx = -1;
-            
+            POINT ptClient;
+            GetCursorPos(&ptClient);
+            ScreenToClient(hwnd, &ptClient);
+            UINT dpi = DpiHelper::GetWindowDpi(hwnd);
+            int idx = HitTestMainToolbar(ptClient.x, ptClient.y, rc.right, rc.bottom, dpi);
+
             if (idx != s_hoveredBtn) {
                 s_hoveredBtn = idx;
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -2185,7 +2336,6 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
                 int dx = abs(ptCur.x - startX);
                 int dy = abs(ptCur.y - startY);
 
-                UINT dpi = DpiHelper::GetWindowDpi(hwnd);
                 int cxDrag = DpiHelper::Scale(4, dpi);
                 int cyDrag = DpiHelper::Scale(4, dpi);
                 HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
@@ -2212,8 +2362,42 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
              s_tracking = false;
              s_hoveredBtn = -1;
              InvalidateRect(hwnd, NULL, FALSE);
+             if (g_autoDockTop && g_isTopDocked && !g_isCollapsedToIcon) {
+                 SetTimer(hwnd, IDT_TOOLBAR_COLLAPSE, 420, NULL);
+             }
         }
         break;
+
+    case WM_EXITSIZEMOVE:
+        {
+            RECT rcWin = { 0 };
+            GetWindowRect(hwnd, &rcWin);
+            HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            UINT dpi = DpiHelper::GetMonitorDpi(hMon);
+            MONITORINFO mi = { sizeof(mi) };
+            RECT rcWork = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+            if (GetMonitorInfo(hMon, &mi)) rcWork = mi.rcWork;
+
+            int dockThresh = DpiHelper::Scale(12, dpi);
+            if (g_autoDockTop && rcWin.top <= rcWork.top + dockThresh) {
+                g_isTopDocked = true;
+                g_isCollapsedToIcon = false;
+                SetWindowPos(hwnd, HWND_TOPMOST, rcWin.left, rcWork.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                POINT pt;
+                GetCursorPos(&pt);
+                RECT rcNew = { 0 };
+                GetWindowRect(hwnd, &rcNew);
+                if (!PtInRect(&rcNew, pt)) {
+                    SetTimer(hwnd, IDT_TOOLBAR_COLLAPSE, 380, NULL);
+                }
+            } else {
+                g_isTopDocked = false;
+                g_isCollapsedToIcon = false;
+                KillTimer(hwnd, IDT_TOOLBAR_COLLAPSE);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
 
     case WM_PAINT:
         {
@@ -2243,69 +2427,102 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
             HBRUSH borderBrush = CreateSolidBrush(RGB(212, 218, 226));
             FrameRect(hdcMem, &rc, borderBrush);
             DeleteObject(borderBrush);
-            
-            // Draw 7 Buttons [Capture][Full] | [DelayR][DelayF] | [RecRegion][RecFull] | [Close]
-            int btnCount = 7;
-            int btnH = rc.bottom;
 
             Graphics g(hdcMem);
             g.SetSmoothingMode(SmoothingModeAntiAlias);
             g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
             g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
 
-            int pad = DpiHelper::Scale(2, dpi);
-            int sepPad = DpiHelper::Scale(8, dpi);
-            float cornerRadius = DpiHelper::ScaleF(6.0f, dpi);
-            float sepWidth = DpiHelper::ScaleF(1.0f, dpi);
-            float hoverBorderW = DpiHelper::ScaleF(1.8f, dpi);
-            
-            auto DrawIcon = [&](int index) {
-                int x = (index * rc.right) / btnCount;
-                int nextX = ((index + 1) * rc.right) / btnCount;
-                int btnW = nextX - x;
-                int cx = x + btnW / 2;
-                int cy = btnH / 2;
+            if (g_isCollapsedToIcon) {
+                int pad = DpiHelper::Scale(3, dpi);
+                int iconSz = (std::max)(8, (int)(std::min)(rc.right, rc.bottom) - pad * 2);
+                RectF dest((REAL)(rc.right - iconSz) * 0.5f, (REAL)(rc.bottom - iconSz) * 0.5f, (REAL)iconSz, (REAL)iconSz);
+                if (g_miniDockIcon) {
+                    g.DrawImage(g_miniDockIcon, dest);
+                }
+                // Subtle top-dock indicator bar at bottom center
+                REAL barW = DpiHelper::ScaleF(10.0f, dpi);
+                REAL barH = DpiHelper::ScaleF(2.0f, dpi);
+                SolidBrush indBrush(Color(180, 0, 120, 212));
+                g.FillRectangle(&indBrush, ((REAL)rc.right - barW) * 0.5f, (REAL)rc.bottom - barH - 1.0f, barW, barH);
+            } else {
+                // Draw 7 Buttons inside [gripW .. rc.right - gripW] + Left/Right mini drag grips
+                MainToolbarLayout l = GetMainToolbarLayout(dpi);
+                int gripW = (std::min)(l.gripW, (int)rc.right / 4);
+                int btnSpan = rc.right - gripW * 2;
+                int btnCount = 7;
+                int btnH = rc.bottom;
 
-                int iconSize = (std::min)(btnW - pad * 2, btnH - pad * 2);
-                if (iconSize < 1) iconSize = 1;
-                RectF destRect((REAL)(cx - iconSize / 2), (REAL)(cy - iconSize / 2),
-                               (REAL)iconSize, (REAL)iconSize);
+                int pad = DpiHelper::Scale(g_smallToolbarMode ? 1 : 2, dpi);
+                int sepPad = DpiHelper::Scale(g_smallToolbarMode ? 4 : 8, dpi);
+                float cornerRadius = DpiHelper::ScaleF(g_smallToolbarMode ? 3.5f : 6.0f, dpi);
+                float sepWidth = DpiHelper::ScaleF(1.0f, dpi);
+                float hoverBorderW = DpiHelper::ScaleF(g_smallToolbarMode ? 1.2f : 1.8f, dpi);
 
-                // DRAW PNG ICON (trimmed ~6% outer margin, clipped to rounded rect)
-                if (index < (int)g_toolbarIcons.size() && g_toolbarIcons[index] != nullptr) {
-                    Gdiplus::Image* pImg = g_toolbarIcons[index];
-                    REAL imgW = (REAL)pImg->GetWidth();
-                    REAL imgH = (REAL)pImg->GetHeight();
-                    if (imgW > 0.0f && imgH > 0.0f) {
-                        GraphicsPath clipPath;
-                        AddRoundedRectPath(clipPath, destRect, cornerRadius);
-                        g.SetClip(&clipPath, CombineModeReplace);
-
-                        REAL trimX = imgW * 0.06f;
-                        REAL trimY = imgH * 0.06f;
-                        REAL trimW = imgW * 0.88f;
-                        REAL trimH = imgH * 0.88f;
-                        g.DrawImage(pImg, destRect, trimX, trimY, trimW, trimH, UnitPixel);
-                        g.ResetClip();
+                auto DrawGrip = [&](int gx, int gw, bool hovered) {
+                    if (gw <= 2) return;
+                    if (hovered) {
+                        SolidBrush gHover(Color(28, 0, 120, 212));
+                        g.FillRectangle(&gHover, gx + 1, 1, gw - 2, btnH - 2);
                     }
-                }
+                    float dotR = DpiHelper::ScaleF(g_smallToolbarMode ? 0.9f : 1.3f, dpi);
+                    float dotGap = DpiHelper::ScaleF(g_smallToolbarMode ? 3.6f : 5.5f, dpi);
+                    float cx = (REAL)gx + (REAL)gw * 0.5f;
+                    float cy = (REAL)btnH * 0.5f;
+                    SolidBrush dotBrush(hovered ? Color(230, 0, 103, 192) : Color(190, 156, 166, 182));
+                    for (int row = -1; row <= 1; ++row) {
+                        g.FillEllipse(&dotBrush, cx - dotR, cy + row * dotGap - dotR, dotR * 2.0f, dotR * 2.0f);
+                    }
+                };
 
-                // Group Separators after index 1 (Screenshot), 3 (Delay), 5 (Record)
-                if (index == 2 || index == 4 || index == 6) {
-                     Pen sepPen(Color(255, 224, 228, 235), sepWidth);
-                     g.DrawLine(&sepPen, x, sepPad, x, btnH - sepPad);
-                }
+                DrawGrip(0, gripW, s_hoveredBtn == -2);
+                DrawGrip(gripW + btnSpan, gripW, s_hoveredBtn == -3);
 
-                // HOVER EFFECT over full-bleed icon (translucent tint + crisp border)
-                if (index == s_hoveredBtn) {
-                    SolidBrush hoverTint(index == 6 ? Color(48, 232, 17, 35) : Color(36, 0, 120, 212));
-                    FillRoundedRect(g, &hoverTint, destRect, cornerRadius);
-                    Pen hoverBorder(index == 6 ? Color(220, 232, 17, 35) : Color(200, 0, 120, 212), hoverBorderW);
-                    DrawRoundedRect(g, &hoverBorder, destRect, cornerRadius);
-                }
-            };
-            
-            for(int i=0; i<btnCount; ++i) DrawIcon(i);
+                auto DrawIcon = [&](int index) {
+                    int x = gripW + (index * btnSpan) / btnCount;
+                    int nextX = gripW + ((index + 1) * btnSpan) / btnCount;
+                    int btnW = nextX - x;
+                    int cx = x + btnW / 2;
+                    int cy = btnH / 2;
+
+                    int iconSize = (std::min)(btnW - pad * 2, btnH - pad * 2);
+                    if (iconSize < 1) iconSize = 1;
+                    RectF destRect((REAL)(cx - iconSize / 2), (REAL)(cy - iconSize / 2),
+                                   (REAL)iconSize, (REAL)iconSize);
+
+                    if (index < (int)g_toolbarIcons.size() && g_toolbarIcons[index] != nullptr) {
+                        Gdiplus::Image* pImg = g_toolbarIcons[index];
+                        REAL imgW = (REAL)pImg->GetWidth();
+                        REAL imgH = (REAL)pImg->GetHeight();
+                        if (imgW > 0.0f && imgH > 0.0f) {
+                            GraphicsPath clipPath;
+                            AddRoundedRectPath(clipPath, destRect, cornerRadius);
+                            g.SetClip(&clipPath, CombineModeReplace);
+
+                            REAL trimX = imgW * 0.06f;
+                            REAL trimY = imgH * 0.06f;
+                            REAL trimW = imgW * 0.88f;
+                            REAL trimH = imgH * 0.88f;
+                            g.DrawImage(pImg, destRect, trimX, trimY, trimW, trimH, UnitPixel);
+                            g.ResetClip();
+                        }
+                    }
+
+                    if (index == 2 || index == 4 || index == 6) {
+                         Pen sepPen(Color(255, 224, 228, 235), sepWidth);
+                         g.DrawLine(&sepPen, x, sepPad, x, btnH - sepPad);
+                    }
+
+                    if (index == s_hoveredBtn) {
+                        SolidBrush hoverTint(index == 6 ? Color(48, 232, 17, 35) : Color(36, 0, 120, 212));
+                        FillRoundedRect(g, &hoverTint, destRect, cornerRadius);
+                        Pen hoverBorder(index == 6 ? Color(220, 232, 17, 35) : Color(200, 0, 120, 212), hoverBorderW);
+                        DrawRoundedRect(g, &hoverBorder, destRect, cornerRadius);
+                    }
+                };
+                
+                for(int i=0; i<btnCount; ++i) DrawIcon(i);
+            }
             
             BitBlt(hdc, 0, 0, rc.right, rc.bottom, hdcMem, 0, 0, SRCCOPY);
             
@@ -2318,6 +2535,21 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
         
     case WM_LBUTTONDOWN:
         {
+             KillTimer(hwnd, IDT_TOOLBAR_COLLAPSE);
+             if (g_isCollapsedToIcon) {
+                 g_isCollapsedToIcon = false;
+                 ApplyMainToolbarSize(hwnd, true, g_isTopDocked);
+                 return 0;
+             }
+             RECT rc;
+             GetClientRect(hwnd, &rc);
+             UINT dpi = DpiHelper::GetWindowDpi(hwnd);
+             int hit = HitTestMainToolbar(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), rc.right, rc.bottom, dpi);
+             if (hit == -2 || hit == -3) {
+                 SendMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                 return 0;
+             }
+
              static POINT s_ptLast;
              GetCursorPos(&s_ptLast);
              SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)(s_ptLast.x | ((long long)s_ptLast.y << 32))); 
@@ -2331,11 +2563,11 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
                 ReleaseCapture();
                 
                 int x = GET_X_LPARAM(lp);
+                int y = GET_Y_LPARAM(lp);
                 RECT rc;
                 GetClientRect(hwnd, &rc);
-                int btnCount = 7;
-                int index = (rc.right > 0 && x >= 0 && x < rc.right) ? (x * btnCount) / rc.right : -1;
-                if (index >= btnCount) index = btnCount - 1;
+                UINT dpi = DpiHelper::GetWindowDpi(hwnd);
+                int index = HitTestMainToolbar(x, y, rc.right, rc.bottom, dpi);
                 
                 if (index == 0) { // Region
                      ShowWindow(hwnd, SW_HIDE);
@@ -2386,6 +2618,18 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
              if (g_pRecToolbar && g_recorder.IsRecording()) {
                  g_pRecToolbar->UpdateStatus(g_recorder.GetDurationMs(), g_recorder.GetFileSize());
              }
+        } else if (wp == IDT_TOOLBAR_COLLAPSE) {
+             KillTimer(hwnd, IDT_TOOLBAR_COLLAPSE);
+             if (g_autoDockTop && g_isTopDocked && !g_isCollapsedToIcon && IsWindowVisible(hwnd) && GetCapture() != hwnd) {
+                 POINT pt;
+                 GetCursorPos(&pt);
+                 RECT rcWin = { 0 };
+                 GetWindowRect(hwnd, &rcWin);
+                 if (!PtInRect(&rcWin, pt)) {
+                     g_isCollapsedToIcon = true;
+                     ApplyMainToolbarSize(hwnd, true, true);
+                 }
+             }
         }
         return 0;
 
@@ -2413,9 +2657,16 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
 
     case WM_TRAYICON:
         if (lp == WM_LBUTTONDBLCLK) {
+            if (g_isCollapsedToIcon) {
+                g_isCollapsedToIcon = false;
+                ApplyMainToolbarSize(hwnd, true, g_isTopDocked);
+            }
             ShowWindow(hwnd, SW_SHOW);
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
             SetForegroundWindow(hwnd);
+            if (g_autoDockTop && g_isTopDocked) {
+                SetTimer(hwnd, IDT_TOOLBAR_COLLAPSE, 1200, NULL);
+            }
         } else if (lp == WM_RBUTTONUP) {
             POINT pt;
             GetCursorPos(&pt);
@@ -2423,6 +2674,8 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
             
             HMENU hMenu = CreatePopupMenu();
             AppendMenu(hMenu, MF_STRING, ID_CTX_SHOW, L"Show Toolbar");
+            AppendMenu(hMenu, MF_STRING | (g_smallToolbarMode ? MF_CHECKED : 0), ID_CTX_SMALL_ICONS, L"小圖示模式 (50%)");
+            AppendMenu(hMenu, MF_STRING | (g_autoDockTop ? MF_CHECKED : 0), ID_CTX_AUTO_DOCK_TOP, L"靠頂自動收合");
             if (PinnedWindowManager::Count() > 0) {
                 AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
                 AppendMenu(hMenu, MF_STRING, ID_CTX_PIN_SHOW, L"顯示所有釘選視窗");
@@ -2447,8 +2700,41 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
             int wmId = LOWORD(wp);
             switch (wmId) {
             case ID_CTX_SHOW:
+                if (g_isCollapsedToIcon) {
+                    g_isCollapsedToIcon = false;
+                    ApplyMainToolbarSize(hwnd, true, g_isTopDocked);
+                }
                 ShowWindow(hwnd, SW_SHOW);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 SetForegroundWindow(hwnd);
+                if (g_autoDockTop && g_isTopDocked) {
+                    SetTimer(hwnd, IDT_TOOLBAR_COLLAPSE, 1200, NULL);
+                }
+                break;
+            case ID_CTX_SMALL_ICONS:
+                g_smallToolbarMode = !g_smallToolbarMode;
+                ApplyMainToolbarSize(hwnd, true, g_isTopDocked);
+                break;
+            case ID_CTX_AUTO_DOCK_TOP:
+                g_autoDockTop = !g_autoDockTop;
+                if (!g_autoDockTop) {
+                    KillTimer(hwnd, IDT_TOOLBAR_COLLAPSE);
+                    g_isTopDocked = false;
+                    if (g_isCollapsedToIcon) {
+                        g_isCollapsedToIcon = false;
+                        ApplyMainToolbarSize(hwnd, true, false);
+                    }
+                } else {
+                    RECT rcWin = { 0 };
+                    GetWindowRect(hwnd, &rcWin);
+                    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    UINT dpi = DpiHelper::GetMonitorDpi(hMon);
+                    MONITORINFO mi = { sizeof(mi) };
+                    if (GetMonitorInfo(hMon, &mi) && rcWin.top <= mi.rcWork.top + DpiHelper::Scale(12, dpi)) {
+                        g_isTopDocked = true;
+                        SetTimer(hwnd, IDT_TOOLBAR_COLLAPSE, 600, NULL);
+                    }
+                }
                 break;
             case ID_CTX_PIN_SHOW:
                 PinnedWindowManager::ShowAll(true);
@@ -2494,6 +2780,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
         
         for (auto img : g_toolbarIcons) delete img;
         g_toolbarIcons.clear();
+        if (g_miniDockIcon) { delete g_miniDockIcon; g_miniDockIcon = nullptr; }
         
         UnregisterHotKey(hwnd, 1);
         UnregisterHotKey(hwnd, 2);
