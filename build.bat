@@ -172,7 +172,7 @@ if errorlevel 1 (
 echo Compiling and Linking C++ sources...
 cl.exe /nologo /std:c++20 /W3 /EHsc /utf-8 /DUNICODE /D_UNICODE /Fo:bin\obj\ ^
     src\main.cpp src\TextDialog.cpp src\DelayDialog.cpp src\PromptDialog.cpp ^
-    src\ScreenRecorder.cpp src\RecordingToolbar.cpp src\RecordingConfigDialog.cpp src\CountdownOverlay.cpp ^
+    src\ScreenRecorder.cpp src\RecordingToolbar.cpp src\RecordingConfigDialog.cpp src\CountdownOverlay.cpp src\PinnedWindow.cpp ^
     bin\obj\app.res ^
     /link /OUT:bin\screen_tool.exe User32.lib Gdiplus.lib Gdi32.lib Comdlg32.lib Comctl32.lib Mf.lib Mfplat.lib Mfreadwrite.lib Mfuuid.lib Shlwapi.lib D3d11.lib Dxgi.lib Ole32.lib > build_log.txt 2>&1
 

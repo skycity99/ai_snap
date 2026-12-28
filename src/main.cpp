@@ -32,6 +32,7 @@ using namespace Gdiplus;
 #include "RecordingToolbar.h"
 #include "RecordingConfigDialog.h"
 #include "CountdownOverlay.h"
+#include "PinnedWindow.h"
 #include "DpiHelper.h"
 #include "resource.h"
 
@@ -103,6 +104,7 @@ private:
     RectF GetToolbarButtonRect(int index, const RECT& tbRect, UINT monDpi) const;
     int HitTestToolbarButton(int x, int y, const RECT& tbRect, UINT monDpi) const;
     POINT GetDominantMonitorCenter();
+    HBITMAP CaptureAnnotatedBitmap(int selLeft, int selTop, int w, int h) const;
 
 private:
     HINSTANCE m_hInstance;
@@ -181,6 +183,10 @@ OverlayWindow* g_pOverlay = nullptr;
 #define ID_CTX_SHOW 1001
 #define ID_CTX_ABOUT 1002
 #define ID_CTX_EXIT 1003
+#define ID_CTX_PIN_SHOW 1004
+#define ID_CTX_PIN_HIDE 1005
+#define ID_CTX_PIN_UNCLICK 1006
+#define ID_CTX_PIN_CLOSE_ALL 1007
 
 NOTIFYICONDATA nid = {};
 
@@ -588,7 +594,7 @@ RectF OverlayWindow::GetToolbarButtonRect(int index, const RECT& tbRect, UINT mo
 }
 
 int OverlayWindow::HitTestToolbarButton(int x, int y, const RECT& tbRect, UINT monDpi) const {
-    for (int i = 0; i < 13; ++i) {
+    for (int i = 0; i < 14; ++i) {
         RectF r = GetToolbarButtonRect(i, tbRect, monDpi);
         if ((REAL)x >= r.X && (REAL)x < r.X + r.Width &&
             (REAL)y >= r.Y && (REAL)y < r.Y + r.Height) {
@@ -600,7 +606,7 @@ int OverlayWindow::HitTestToolbarButton(int x, int y, const RECT& tbRect, UINT m
 
 RECT OverlayWindow::GetSmartToolbarRect() {
     UINT monDpi = GetSelectionMonitorDpi();
-    int btnCount = 13;
+    int btnCount = 14;
     int padX = DpiHelper::Scale(6, monDpi);
     int padY = DpiHelper::Scale(5, monDpi);
     int btnW = DpiHelper::Scale(38, monDpi);
@@ -655,6 +661,31 @@ RECT OverlayWindow::GetSmartToolbarRect() {
     // Convert back to Client Coordinates (Relative to Virtual Screen TopLeft)
     return { tbScreenX - m_virtualScreenX, tbScreenY - m_virtualScreenY, 
              tbScreenX - m_virtualScreenX + tbW, tbScreenY - m_virtualScreenY + tbH };
+}
+
+HBITMAP OverlayWindow::CaptureAnnotatedBitmap(int selLeft, int selTop, int w, int h) const {
+    if (w <= 0 || h <= 0) return NULL;
+    HDC hdcScreen = GetDC(NULL);
+    HDC hdcMem = CreateCompatibleDC(hdcScreen);
+    HBITMAP hbmClip = CreateCompatibleBitmap(hdcScreen, w, h);
+    if (hbmClip) {
+        HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, hbmClip);
+        {
+            Graphics g(hdcMem);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            if (m_screenBitmap) {
+                g.DrawImage(m_screenBitmap, 0, 0, selLeft, selTop, w, h, UnitPixel);
+            }
+            g.TranslateTransform((REAL)-selLeft, (REAL)-selTop);
+            for (const auto* shape : m_shapes) {
+                const_cast<Shape*>(shape)->Draw(g);
+            }
+        }
+        SelectObject(hdcMem, hbmOld);
+    }
+    DeleteDC(hdcMem);
+    ReleaseDC(NULL, hdcScreen);
+    return hbmClip;
 }
 
 POINT OverlayWindow::GetDominantMonitorCenter() {
@@ -877,7 +908,7 @@ void OverlayWindow::OnPaint(HDC hdc) {
     bool showToolbar = m_selectionFinished && (m_mode == MODE_SCREENSHOT_REGION || m_mode == MODE_SCREENSHOT_FULLSCREEN);
     
     if (showToolbar) {
-        int btnCount = 13;
+        int btnCount = 14;
 
         RECT tbRect = GetSmartToolbarRect();
         int tbX = tbRect.left;
@@ -933,7 +964,7 @@ void OverlayWindow::OnPaint(HDC hdc) {
                 FillRoundedRect(graphics, &activeBrush, rect, btnRadius);
                 DrawRoundedRect(graphics, &activeBorder, rect, btnRadius);
             } else if (hovered) {
-                if (index == 12) {
+                if (index == 13) {
                     FillRoundedRect(graphics, &closeHoverBrush, rect, btnRadius);
                 } else if (index == 11) {
                     FillRoundedRect(graphics, &saveHoverBrush, rect, btnRadius);
@@ -946,8 +977,9 @@ void OverlayWindow::OnPaint(HDC hdc) {
             Color fg = baseIconColor;
             if (disabled) fg = disabledIconColor;
             else if (active) fg = activeIconColor;
-            else if (hovered && index == 12) fg = Color(255, 255, 255, 255);
+            else if (hovered && index == 13) fg = Color(255, 255, 255, 255);
             else if (hovered && index == 11) fg = saveHoverIconColor;
+            else if (hovered && index == 12) fg = activeIconColor;
 
             Pen iconPen(fg, 1.8f * s);
             iconPen.SetStartCap(LineCapRound);
@@ -1062,7 +1094,14 @@ void OverlayWindow::OnPaint(HDC hdc) {
                     PointF(cx + 6.5f * s, cy + 2.5f * s)
                 };
                 graphics.DrawLines(&iconPen, tray, 4);
-            } else if (index == 12) { // Close
+            } else if (index == 12) { // Window (Pin & Copy)
+                // Pin / Floating window icon
+                DrawRoundedRect(graphics, &iconPen, RectF(cx - 6.5f * s, cy - 5.5f * s, 13.0f * s, 11.0f * s), 2.0f * s);
+                graphics.DrawLine(&iconPen, cx - 6.0f * s, cy - 2.0f * s, cx + 6.0f * s, cy - 2.0f * s);
+                SolidBrush pinDot(fg);
+                graphics.FillEllipse(&pinDot, cx - 1.5f * s, cy + 0.5f * s, 3.0f * s, 3.0f * s);
+                graphics.DrawLine(&iconPen, cx, cy + 2.0f * s, cx, cy + 7.0f * s);
+            } else if (index == 13) { // Close
                 graphics.DrawLine(&iconPen, cx - 5.5f * s, cy - 5.5f * s, cx + 5.5f * s, cy + 5.5f * s);
                 graphics.DrawLine(&iconPen, cx + 5.5f * s, cy - 5.5f * s, cx - 5.5f * s, cy + 5.5f * s);
             }
@@ -1087,10 +1126,11 @@ void OverlayWindow::OnPaint(HDC hdc) {
         DrawBtn(10, false, false);
         DrawBtn(11, false, false);
         DrawBtn(12, false, false);
+        DrawBtn(13, false, false);
 
         // Draw Rounded Tooltip
         if (m_hoveredButtonIndex >= 0 && m_hoveredButtonIndex < btnCount) {
-            const WCHAR* tips[] = { L"Rectangle", L"Oval", L"Text", L"Pen", L"Arrow", L"Color", L"Size", L"Style", L"Undo", L"Redo", L"Copy", L"Save", L"Close" };
+            const WCHAR* tips[] = { L"Rectangle", L"Oval", L"Text", L"Pen", L"Arrow", L"Color", L"Size", L"Style", L"Undo", L"Redo", L"Copy", L"Save", L"Window (Pin & Copy)", L"Close" };
             const WCHAR* text = tips[m_hoveredButtonIndex];
 
             RectF bound;
@@ -1212,7 +1252,7 @@ void OverlayWindow::OnMouseDown(int x, int y) {
 
     if (m_selectionFinished) {
         // Toolbar Logic
-        int btnCount = 13;
+        int btnCount = 14;
         RECT tbRect = GetSmartToolbarRect();
         int tbX = tbRect.left;
         int tbY = tbRect.top;
@@ -1379,84 +1419,75 @@ void OverlayWindow::OnMouseDown(int x, int y) {
                 int w = selRight - selLeft;
                 int h = selBottom - selTop;
                 if (w > 0 && h > 0) {
-                    HDC hdcScreen = GetDC(NULL);
-                    HDC hdcMem = CreateCompatibleDC(hdcScreen);
-                    HBITMAP hbmClip = CreateCompatibleBitmap(hdcScreen, w, h);
-                    HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, hbmClip);
-                    {
-                        Graphics g(hdcMem);
-                        g.SetSmoothingMode(SmoothingModeAntiAlias);
-                        if (m_screenBitmap) {
-                            g.DrawImage(m_screenBitmap, 0, 0, selLeft, selTop, w, h, UnitPixel);
+                    HBITMAP hbmClip = CaptureAnnotatedBitmap(selLeft, selTop, w, h);
+                    if (hbmClip) {
+                        bool keepBitmap = false;
+                        if (OpenClipboard(m_hwnd)) {
+                            EmptyClipboard();
+                            if (SetClipboardData(CF_BITMAP, hbmClip) != NULL) {
+                                keepBitmap = true;
+                            }
+                            CloseClipboard();
                         }
-                        g.TranslateTransform((REAL)-selLeft, (REAL)-selTop);
-                        for (const auto* shape : m_shapes) {
-                            const_cast<Shape*>(shape)->Draw(g);
-                        }
+                        if (!keepBitmap) DeleteObject(hbmClip);
                     }
-                    SelectObject(hdcMem, hbmOld);
-
-                    bool keepBitmap = false;
-                    if (OpenClipboard(m_hwnd)) {
-                        EmptyClipboard();
-                        if (SetClipboardData(CF_BITMAP, hbmClip) != NULL) {
-                            keepBitmap = true;
-                        }
-                        CloseClipboard();
-                    }
-                    if (!keepBitmap) {
-                        DeleteObject(hbmClip);
-                    }
-                    DeleteDC(hdcMem);
-                    ReleaseDC(NULL, hdcScreen);
                     Hide();
                 }
-             } else if (btnIndex == 11) { // SAVE
+            } else if (btnIndex == 11) { // SAVE
                 int w = selRight - selLeft;
                 int h = selBottom - selTop;
                 if (w > 0 && h > 0) {
                     std::wstring path;
                     POINT ptCenter = GetDominantMonitorCenter();
                     if (SaveFileDialog(m_hwnd, path, ptCenter.x, ptCenter.y)) {
-                        HDC hdcScreen = GetDC(NULL);
-                        HDC hdcMem = CreateCompatibleDC(hdcScreen);
-                        HBITMAP hbmClip = CreateCompatibleBitmap(hdcScreen, w, h);
-                        HBITMAP hbmOld = (HBITMAP)SelectObject(hdcMem, hbmClip);
-                        {
-                            Graphics g(hdcMem);
-                            g.SetSmoothingMode(SmoothingModeAntiAlias);
-                            if (m_screenBitmap) {
-                                g.DrawImage(m_screenBitmap, 0, 0, selLeft, selTop, w, h, UnitPixel);
+                        HBITMAP hbmClip = CaptureAnnotatedBitmap(selLeft, selTop, w, h);
+                        if (hbmClip) {
+                            CLSID encoderClsid;
+                            std::wstring ext = L"jpg";
+                            size_t pos = path.find_last_of(L".");
+                            if (pos != std::wstring::npos) ext = path.substr(pos + 1);
+                            std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+
+                            if (ext == L"png") GetEncoderClsid(L"image/png", &encoderClsid);
+                            else if (ext == L"bmp") GetEncoderClsid(L"image/bmp", &encoderClsid);
+                            else GetEncoderClsid(L"image/jpeg", &encoderClsid);
+
+                            {
+                                Bitmap bmp(hbmClip, NULL);
+                                bmp.Save(path.c_str(), &encoderClsid, NULL);
                             }
-                            g.TranslateTransform((REAL)-selLeft, (REAL)-selTop);
-                            for (const auto* shape : m_shapes) {
-                                const_cast<Shape*>(shape)->Draw(g);
-                            }
+                            DeleteObject(hbmClip);
                         }
-                        SelectObject(hdcMem, hbmOld);
-
-                        CLSID encoderClsid;
-                        std::wstring ext = L"jpg";
-                        size_t pos = path.find_last_of(L".");
-                        if (pos != std::wstring::npos) ext = path.substr(pos + 1);
-                        std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-
-                        if (ext == L"png") GetEncoderClsid(L"image/png", &encoderClsid);
-                        else if (ext == L"bmp") GetEncoderClsid(L"image/bmp", &encoderClsid);
-                        else GetEncoderClsid(L"image/jpeg", &encoderClsid);
-
-                        {
-                            Bitmap bmp(hbmClip, NULL);
-                            bmp.Save(path.c_str(), &encoderClsid, NULL);
-                        }
-
-                        DeleteObject(hbmClip);
-                        DeleteDC(hdcMem);
-                        ReleaseDC(NULL, hdcScreen);
                         Hide();
                     }
                 }
-            } else if (btnIndex == 12) { // CLOSE
+            } else if (btnIndex == 12) { // WINDOW (Pin & Copy)
+                int w = selRight - selLeft;
+                int h = selBottom - selTop;
+                if (w > 0 && h > 0) {
+                    HBITMAP hbmClip = CaptureAnnotatedBitmap(selLeft, selTop, w, h);
+                    if (hbmClip) {
+                        RECT rcScreen = {
+                            selLeft + m_virtualScreenX,
+                            selTop + m_virtualScreenY,
+                            selRight + m_virtualScreenX,
+                            selBottom + m_virtualScreenY
+                        };
+                        PinnedWindowManager::Create(m_hInstance, hbmClip, rcScreen);
+
+                        bool keepBitmap = false;
+                        if (OpenClipboard(m_hwnd)) {
+                            EmptyClipboard();
+                            if (SetClipboardData(CF_BITMAP, hbmClip) != NULL) {
+                                keepBitmap = true;
+                            }
+                            CloseClipboard();
+                        }
+                        if (!keepBitmap) DeleteObject(hbmClip);
+                    }
+                    Hide();
+                }
+            } else if (btnIndex == 13) { // CLOSE
                 Hide();
             }
             return;
@@ -2392,6 +2423,16 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
             
             HMENU hMenu = CreatePopupMenu();
             AppendMenu(hMenu, MF_STRING, ID_CTX_SHOW, L"Show Toolbar");
+            if (PinnedWindowManager::Count() > 0) {
+                AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
+                AppendMenu(hMenu, MF_STRING, ID_CTX_PIN_SHOW, L"顯示所有釘選視窗");
+                AppendMenu(hMenu, MF_STRING, ID_CTX_PIN_HIDE, L"隱藏所有釘選視窗");
+                if (PinnedWindowManager::HasClickThrough()) {
+                    AppendMenu(hMenu, MF_STRING, ID_CTX_PIN_UNCLICK, L"解除所有滑鼠穿透");
+                }
+                AppendMenu(hMenu, MF_STRING, ID_CTX_PIN_CLOSE_ALL, L"關閉所有釘選視窗");
+            }
+            AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenu(hMenu, MF_STRING, ID_CTX_ABOUT, L"About");
             AppendMenu(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenu(hMenu, MF_STRING, ID_CTX_EXIT, L"Exit");
@@ -2409,8 +2450,20 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
                 ShowWindow(hwnd, SW_SHOW);
                 SetForegroundWindow(hwnd);
                 break;
+            case ID_CTX_PIN_SHOW:
+                PinnedWindowManager::ShowAll(true);
+                break;
+            case ID_CTX_PIN_HIDE:
+                PinnedWindowManager::ShowAll(false);
+                break;
+            case ID_CTX_PIN_UNCLICK:
+                PinnedWindowManager::DisableAllClickThrough();
+                break;
+            case ID_CTX_PIN_CLOSE_ALL:
+                PinnedWindowManager::CloseAll();
+                break;
             case ID_CTX_ABOUT:
-                MessageBox(hwnd, L"Gravity Screen Tool v1.0", L"About", MB_OK);
+                MessageBox(hwnd, L"Gravity Screen Tool v1.1", L"About", MB_OK);
                 break;
             case ID_CTX_EXIT:
                 PostQuitMessage(0);
@@ -2432,6 +2485,7 @@ LRESULT CALLBACK MainWindowProc(HWND hwnd, UINT uMsg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
+        PinnedWindowManager::CloseAll();
         {
             HWND hTooltip = (HWND)GetProp(hwnd, L"HTOOLTIP");
             if (hTooltip) DestroyWindow(hTooltip);
